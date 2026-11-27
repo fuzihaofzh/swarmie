@@ -27,6 +27,7 @@ export class ServerConnection {
   private pingTimer: ReturnType<typeof setInterval> | undefined;
   private shutdown = false;
   private disposed = false;
+  private authExpired = false;
   private retryPaused = false;
   private reconnectAttempts = 0;
   private pendingSessionSettings = new Map<string, SessionSettingsPatch>();
@@ -44,7 +45,7 @@ export class ServerConnection {
   }
 
   connect(force = false): void {
-    if (this.disposed || this.shutdown) return;
+    if (this.disposed || this.shutdown || this.authExpired) return;
     if (this.retryPaused && !force) return;
     if (
       !force &&
@@ -110,10 +111,12 @@ export class ServerConnection {
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       if (this.ws !== ws) return;
       this.ws = null;
       clearInterval(this.pingTimer);
+      if (event?.code === 4001) this.requireLogin();
+      if (this.authExpired) return;
       if (!this.shutdown && !this.disposed) {
         if (this.retryPaused) {
           // A remote server errored (often a transient blip or a momentarily
@@ -141,8 +144,22 @@ export class ServerConnection {
         this.retryPaused = true;
       }
       useServerStore.getState().setConnectionStatus(this.serverUrl, 'error');
+      // Browsers hide the HTTP status of a rejected upgrade. Check it over REST
+      // so an expired token does not reconnect forever after a reload/restart.
+      void fetch(`${this.apiBase()}/api/health`, { headers: this.authHeaders() })
+        .then((response) => { if (!this.disposed && response.status === 401) this.requireLogin(); })
+        .catch(() => {});
       ws.close();
     };
+  }
+
+  private requireLogin(): void {
+    this.authExpired = true;
+    clearTimeout(this.reconnectTimer);
+    clearInterval(this.pingTimer);
+    useServerStore.getState().setConnectionStatus(this.serverUrl, 'auth-required');
+    if (this.isLocal) window.location.assign('/login');
+    else useSessionStore.getState().removeServerSessions(this.serverUrl);
   }
 
   private async refreshSessionList(): Promise<void> {

@@ -24,6 +24,7 @@ Terminal-based AI agents are powerful, but managing many of them across machines
 - **One-click auto-approve** — Toggle the switch on any tab to auto-accept agent prompts. Let your agents run hands-free.
 - **Agent status at a glance** — See which agents are running, thinking, or waiting for input — right in the tab icon.
 - **Works with everything** — Claude Code, Codex, Gemini CLI, Oh My Pi, Aider, or plain `bash`. If it runs in a terminal, it works.
+- **Inline images** — Screenshots and diagrams drawn with iTerm2 (OSC 1337), Kitty or Sixel graphics render in the browser pane instead of leaving blank rows.
 - **Zero config** — `npm install -g swarmie && swarmie`. That's it.
 
 ## Install
@@ -70,11 +71,49 @@ swarmie                               # Terminal 2 — appears in the same dashb
 Run swarmie on a remote machine, connect from your local dashboard. Sessions from all machines appear side by side.
 
 ```bash
-# Remote server
-swarmie --host 0.0.0.0 --password mysecret
+# Remote server (SSH tunnel: keep the service bound to loopback)
+swarmie --password 'use-a-long-unique-password'
 
-# Local browser → open drawer (☰) → add remote address + password
+# On your computer, forward a local port to the remote service
+ssh -N -L 43200:127.0.0.1:3200 user@remote-host
+
+# Local browser → open drawer (☰) → add http://localhost:43200 + password
 ```
+
+Bare remote addresses default to HTTPS; localhost addresses default to HTTP.
+For HTTPS hosting, bind Swarmie to loopback behind an HTTPS reverse proxy, set
+`SWARMIE_TRUST_LOCAL_PROXY=1`, and have the proxy overwrite `X-Forwarded-Proto`,
+`X-Forwarded-Host`, and `X-Forwarded-For` with the verified request values. Only
+loopback proxy peers are trusted. Do not expose the backend port publicly.
+
+If an encrypted VPN already protects the connection, you can explicitly enable
+HTTP with `SWARMIE_ALLOW_INSECURE_HTTP=1 swarmie --host <VPN-IP> --password
+'use-a-long-unique-password'` and enter the full `http://` URL in the dashboard.
+This option does not encrypt traffic itself. Remote HTTP is otherwise rejected.
+
+### Authentication and upgrades
+
+- First-time setup requires the one-time key printed in the server terminal.
+  New passwords (including `--password`) require at least 12 characters, up to 1024 bytes.
+- Existing stored passwords still work and migrate to salted scrypt on successful
+  login. Change an old weak password using **Change Password**.
+- Each login gets an independent random token valid for 24 hours. Restarting the
+  server invalidates all logins. Old hash-based cookies/tokens cannot be reused.
+- Changing the password revokes every login and closes its WebSockets immediately;
+  **Sign out** revokes the current login. Remote connections show **Sign in** when
+  reauthentication is needed; entering the same server again replaces its token.
+- Instances sharing a configuration check password changes before accepting requests
+  or WebSocket input, and check every 500 ms to revoke idle connections. Invalid or
+  missing credentials fail closed. Concurrent password updates cannot overwrite each other.
+- Remote dashboards use explicit tokens. Cookies are accepted only from the same
+  origin, and cross-origin responses never allow credentialed cookie access.
+- Login, setup, and password changes share a budget of 10 attempts per address per
+  15 minutes, with a global limit and bounded password-verification concurrency.
+- On POSIX systems, the configuration directory and file are restricted to `700`
+  and `600`. Unreadable or corrupt configuration fails closed instead of reopening setup.
+- New recordings use unique filenames confined to the configured recording directory
+  and POSIX file permissions `600`; newly created recording directories use `700`.
+  Display names are preserved in recording headers. Existing recordings are not migrated.
 
 ## Supported Agents
 

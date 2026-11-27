@@ -98,6 +98,11 @@ export function useMultiWebSocket() {
 
     // Add new servers
     for (const server of servers) {
+      const existing = conns.get(server.url);
+      if (existing && existing.token !== server.token) {
+        existing.disconnect();
+        conns.delete(server.url);
+      }
       if (!conns.has(server.url)) {
         const conn = new ServerConnection(server.url, server.token);
         conns.set(server.url, conn);

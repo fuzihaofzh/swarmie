@@ -6,7 +6,7 @@ export interface ServerEntry {
   token?: string;
 }
 
-export type ConnectionStatus = 'connecting' | 'connected' | 'disconnected' | 'error';
+export type ConnectionStatus = 'connecting' | 'connected' | 'disconnected' | 'error' | 'auth-required';
 
 /** The local server is represented by this sentinel URL */
 export const LOCAL_SERVER = '';
@@ -43,8 +43,10 @@ export const useServerStore = create<ServerState>((set) => ({
     set((state) => {
       // Normalize: strip trailing slash
       const normalized = url.replace(/\/+$/, '');
-      if (!normalized || state.servers.some((s) => s.url === normalized)) return state;
-      const servers = [...state.servers, { url: normalized, label: label || normalized, token }];
+      if (!normalized) return state;
+      const existing = state.servers.find((s) => s.url === normalized);
+      const entry = { url: normalized, label: label || existing?.label || normalized, token };
+      const servers = existing ? state.servers.map((s) => s.url === normalized ? entry : s) : [...state.servers, entry];
       saveServers(servers);
       return { servers };
     }),

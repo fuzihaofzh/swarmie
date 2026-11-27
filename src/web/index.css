@@ -1411,6 +1411,28 @@ body,
   line-height: normal;
 }
 
+/* Inline terminal images (Kitty APC / iTerm2 OSC 1337 / Sixel). The layer sits
+   over .xterm-screen like the math layer; each picture is translated onto the
+   buffer row it was emitted at and follows the viewport as it scrolls. */
+.term-image-layer {
+  position: absolute;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 9;
+}
+.term-image {
+  position: absolute;
+  top: 0;
+  left: 0;
+  will-change: transform;
+}
+.term-image > * {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+}
+
 /* Gap-closing line overlay: re-renders a whole line as inline text + math so
    the rendered formula sits flush against the surrounding text (no reserved
    source whitespace). Uses normal inline flow, not flex. */

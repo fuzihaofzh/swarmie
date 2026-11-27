@@ -12,6 +12,9 @@ export interface ServerOptions {
   port: number;
   host?: string;
   password?: string;
+  allowInsecureHttp?: boolean;
+  /** Only trust a reverse proxy connecting over loopback, never arbitrary peers. */
+  trustLocalProxy?: boolean;
 }
 
 export interface ServerHandle {
@@ -27,10 +30,12 @@ export async function createServer(
   manager: SessionManager,
   options: ServerOptions,
 ): Promise<ServerHandle> {
-  const app = Fastify({ logger: false });
+  const trustLocalProxy = options.trustLocalProxy ?? process.env.SWARMIE_TRUST_LOCAL_PROXY === '1';
+  const app = Fastify({ logger: false, trustProxy: trustLocalProxy ? 'loopback' : false });
 
   // CORS must be registered BEFORE auth so that CORS headers appear on 401 responses too
-  await app.register(cors, { origin: true, credentials: true });
+  // Remote dashboards send explicit Bearer tokens. Never authorize ambient cookies cross-origin.
+  await app.register(cors, { origin: true, credentials: false, allowedHeaders: ['Content-Type', 'Authorization'] });
 
   // Do not use @fastify/compress globally here. On the EL9/Node 22 deployment
   // path it can return `content-encoding: gzip/br` with an empty body for
@@ -39,7 +44,9 @@ export async function createServer(
   // assets or route-scoped compression with an integration test for /login.
 
   // Auth: always enabled. CLI --password overrides; otherwise uses stored password or prompts setup.
-  setupAuth(app, options.password);
+  const auth = await setupAuth(app, options.password, {
+    allowInsecureHttp: options.allowInsecureHttp ?? process.env.SWARMIE_ALLOW_INSECURE_HTTP === '1',
+  });
 
   // WebSocket support. Enable per-message deflate: terminal output is highly
   // compressible text (typically 5-10x), so compressing /ws frames is the
@@ -50,6 +57,7 @@ export async function createServer(
   // concurrencyLimit keep ws's known perMessageDeflate memory growth in check.
   await app.register(websocket, {
     options: {
+      maxPayload: 24 * 1024 * 1024, // accommodates the existing 16 MiB clipboard image limit
       perMessageDeflate: {
         threshold: 1024, // skip tiny frames — compression overhead isn't worth it
         concurrencyLimit: 10,
@@ -62,7 +70,7 @@ export async function createServer(
   setupRoutes(app, manager);
 
   // WebSocket handler
-  const { broadcastShutdown, stop: stopWebSocket, setCliSize, dropCliSize } = setupWebSocket(app, manager);
+  const { broadcastShutdown, stop: stopWebSocket, setCliSize, dropCliSize } = setupWebSocket(app, manager, auth);
 
   // Static files (web dashboard)
   await setupStatic(app);

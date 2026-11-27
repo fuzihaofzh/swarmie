@@ -1,3 +1,4 @@
+import { normalizeServerAddress } from './serverAddress';
 import { useEffect, useState, useMemo, useCallback, useRef } from 'react';
 import { DockviewReact, Orientation, type DockviewReadyEvent, type DockviewApi, type IDockviewHeaderActionsProps } from 'dockview';
 import 'dockview/dist/styles/dockview.css';
@@ -604,6 +605,10 @@ function SettingsModal({
           <section className="settings-panel-section">
             <h3>Account</h3>
             <a href="/change-password" className="drawer-link">Change Password</a>
+            <button className="drawer-link" onClick={async () => {
+              const response = await fetch('/api/auth/logout', { method: 'POST' });
+              if (response.ok || response.status === 401) window.location.assign('/login');
+            }}>Sign out</button>
           </section>
         </div>
       </div>
@@ -981,19 +986,21 @@ function DrawerServers() {
   const handleAdd = async () => {
     const trimmed = url.trim();
     if (!trimmed) return;
-    const normalized = trimmed.startsWith('http') ? trimmed : `http://${trimmed}`;
 
     setAdding(true);
     setAuthError('');
     try {
+      const normalized = normalizeServerAddress(trimmed);
       // Authenticate with remote server
       const res = await fetch(`${normalized}/api/auth`, {
+        credentials: 'omit',
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password }),
       });
       if (!res.ok) {
-        setAuthError('Authentication failed');
+        const problem = await res.json().catch(() => ({}));
+        setAuthError(problem.error || 'Authentication failed');
         setAdding(false);
         return;
       }
@@ -1001,8 +1008,8 @@ function DrawerServers() {
       addServer(normalized, undefined, data.token);
       setUrl('');
       setPassword('');
-    } catch {
-      setAuthError('Cannot connect to server');
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : 'Cannot connect to server');
     }
     setAdding(false);
   };
@@ -1027,6 +1034,9 @@ function DrawerServers() {
               <>
                 <span className="server-dot" style={{ background: statusDotColor(status) }} />
                 <span className="server-label">{s.label}</span>
+                {status === 'auth-required' && (
+                  <button className="server-retry" onClick={() => { setUrl(s.url); setPassword(''); }}>Sign in</button>
+                )}
                 {(status === 'error' || status === 'disconnected') && (
                   <button
                     className="server-retry"
@@ -1053,7 +1063,7 @@ function DrawerServers() {
       <div className="server-add-row">
         <input
           type="text"
-          placeholder="host:port or URL"
+          placeholder="https://host or localhost:port"
           value={url}
           onChange={(e) => setUrl(e.target.value)}
         />
@@ -1065,7 +1075,7 @@ function DrawerServers() {
           onKeyDown={(e) => e.key === 'Enter' && handleAdd()}
         />
         <button onClick={handleAdd} disabled={!url.trim() || !password || adding}>
-          {adding ? '...' : 'Add'}
+          {adding ? '...' : servers.some((s) => s.url === url.trim()) ? 'Sign in' : 'Add'}
         </button>
       </div>
       {authError && <div className="server-auth-error">{authError}</div>}

@@ -22,7 +22,7 @@ class FakeWebSocket {
   sent: string[] = [];
   onopen: (() => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event?: { code: number }) => void) | null = null;
   onerror: (() => void) | null = null;
 
   constructor(
@@ -82,6 +82,38 @@ describe('ServerConnection session settings sync', () => {
     ]);
 
     conn.disconnect();
+  });
+
+  it('stops reconnecting and requests sign-in when the server revokes a remote login', async () => {
+    const { ServerConnection } = await import('../src/web/hooks/useWebSocket.js');
+    const { useServerStore } = await import('../src/web/hooks/useServers.js');
+    const conn = new ServerConnection('https://remote.example', 'expired-token');
+    conn.connect();
+    FakeWebSocket.instances[0].onclose?.({ code: 4001 });
+    expect(useServerStore.getState().connectionStatus['https://remote.example']).toBe('auth-required');
+    vi.advanceTimersByTime(60_000);
+    conn.connect(true);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    conn.disconnect();
+  });
+
+  it('sends a revoked local login to the login page', async () => {
+    const assign = vi.fn();
+    vi.stubGlobal('window', { location: { protocol: 'http:', host: 'localhost:3200', assign } });
+    const { ServerConnection } = await import('../src/web/hooks/useWebSocket.js');
+    const conn = new ServerConnection('');
+    conn.connect();
+    FakeWebSocket.instances[0].onclose?.({ code: 4001 });
+    expect(assign).toHaveBeenCalledWith('/login');
+    conn.disconnect();
+  });
+
+  it('replaces the expired remote token on sign-in without duplicating the server', async () => {
+    const { useServerStore } = await import('../src/web/hooks/useServers.js');
+    useServerStore.getState().addServer('https://remote.example', 'Remote', 'old-token');
+    useServerStore.getState().addServer('https://remote.example', undefined, 'new-token');
+    expect(useServerStore.getState().servers).toEqual([{ url: 'https://remote.example', label: 'Remote', token: 'new-token' }]);
+    expect(localStorage.getItem('swarmie-servers')).not.toContain('old-token');
   });
 
   it('hydrates legacy idle timestamps once across REST and WS lists, preserving unread Done', async () => {

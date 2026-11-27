@@ -6,6 +6,7 @@ import { WebglAddon } from '@xterm/addon-webgl';
 import { CanvasAddon } from '@xterm/addon-canvas';
 import '@xterm/xterm/css/xterm.css';
 import { useUIStore } from '../hooks/useUI';
+import { TerminalImageLayer } from '../terminalImages';
 import { detectMath, renderMath, cellWidthOf, type MathItem } from '../latex';
 import { themes } from '../themes';
 import {
@@ -283,6 +284,8 @@ export function TerminalView({
   // scrolls, without re-running detection.
   const mathLayerRef = useRef<HTMLDivElement | null>(null);
   const mathOverlaysRef = useRef<Map<string, { el: HTMLDivElement; startAbs: number; endAbs: number }>>(new Map());
+  // Inline images (Kitty/iTerm2/Sixel) painted over the terminal grid.
+  const imageLayerRef = useRef<TerminalImageLayer | null>(null);
 
   const themeName = useUIStore((s) => s.theme);
   const fontSize = useUIStore((s) => s.fontSize);
@@ -419,6 +422,14 @@ export function TerminalView({
       const fitAddon = new FitAddon();
       term.loadAddon(fitAddon);
       term.open(el);
+
+      // xterm.js has no graphics protocol: decode Kitty/iTerm2/Sixel image
+      // sequences out of the byte stream and paint them over the grid.
+      const imageLayer = new TerminalImageLayer(term, {
+        sendInput: onInput ? (data) => onInput(data) : undefined,
+      });
+      imageLayer.attach();
+      imageLayerRef.current = imageLayer;
 
       // Replaying a historical ED(3) must not erase the older rows the user
       // just requested. Keep live clear-scrollback commands working normally.
@@ -754,6 +765,8 @@ export function TerminalView({
       capturedDuringLoadRef.current = [];
       capturedDuringLoadBytesRef.current = 0;
       mountedTerms.delete(sessionId);
+      imageLayerRef.current?.dispose();
+      imageLayerRef.current = null;
       termRef.current?.dispose();
       termRef.current = null;
       fitRef.current = null;
@@ -1766,7 +1779,8 @@ export function TerminalView({
         writeInFlight = true;
         const writeStart = performance.now();
         const writeBytes = frameData.length;
-        term.write(decodeTerminalBytes([frameData], term, alternateScreenFilter, utf8Decoder), () => {
+        const decodedFrame = decodeTerminalBytes([frameData], term, alternateScreenFilter, utf8Decoder);
+        const afterFrame = () => {
           if (disposed) return;
           // Client-side jank visibility: a slow term.write is the main suspect
           // for a "frozen" tab. Log it with buffer size so we can see whether
@@ -1802,7 +1816,9 @@ export function TerminalView({
           if (pendingChunks.length > 0 || releaseSynchronizedFrame) {
             scheduleFlush();
           }
-        });
+        };
+        if (imageLayerRef.current) imageLayerRef.current.write(decodedFrame, afterFrame);
+        else term.write(decodedFrame, afterFrame);
       });
     };
     const cancelScheduledFlush = () => {
@@ -1997,7 +2013,9 @@ export function TerminalView({
           capturedDuringLoadRef.current = [];
           capturedDuringLoadBytesRef.current = 0;
           for (const c of tail) {
-            term.write(decodeTerminalBytes([c.bin], term, alternateScreenFilter, utf8Decoder));
+            const decodedTail = decodeTerminalBytes([c.bin], term, alternateScreenFilter, utf8Decoder);
+            if (imageLayerRef.current) imageLayerRef.current.write(decodedTail);
+            else term.write(decodedTail);
           }
           // If the rebuilt buffer already fills xterm's scrollback, older bytes
           // can't be displayed (they'd be discarded on the next rebuild), so stop
@@ -2036,6 +2054,7 @@ export function TerminalView({
       utf8Decoder.reset();
       resetSynchronizedFrames();
       term.reset();
+      imageLayerRef.current?.clear();
       if (rebuildChunks.length > 0) {
         // Strip queries before slicing so our byte budget cannot split a
         // query and accidentally answer it into the live PTY.
@@ -2063,7 +2082,9 @@ export function TerminalView({
             reportedProgress = progress;
             setHistoryProgress(progress);
           }
-          term.write(decodeTerminalBytes([bin], term, alternateScreenFilter, utf8Decoder), writeNextChunk);
+          const decodedChunk = decodeTerminalBytes([bin], term, alternateScreenFilter, utf8Decoder);
+          if (imageLayerRef.current) imageLayerRef.current.write(decodedChunk, writeNextChunk);
+          else term.write(decodedChunk, writeNextChunk);
         };
         writeNextChunk();
       } else {

@@ -210,9 +210,43 @@ export interface AdapterOptions {
  * shutil.get_terminal_size() — and therefore tqdm — prefers $COLUMNS when
  * set, so without this scrub a narrowed PTY still produces wide progress
  * bars and viewers re-wrap them.
+ *
+ * Terminal identity markers (TERM_PROGRAM, LC_TERMINAL, KITTY_WINDOW_ID, …)
+ * describe the emulator Swarmie's server was launched from, not the pane the
+ * PTY renders in. Swarmie's pane implements the iTerm2 inline-image protocol
+ * (OSC 1337 File) and answers its cell-size query, so it advertises that
+ * identity deliberately below — but the rest of the launch terminal's markers
+ * must not leak, or a child reports capabilities (Kitty graphics, Sixel,
+ * WezTerm placements) the browser renderer cannot honour.
  */
+const TERMINAL_IDENTITY_ENV = [
+  'TERM_PROGRAM',
+  'TERM_PROGRAM_VERSION',
+  'LC_TERMINAL',
+  'LC_TERMINAL_VERSION',
+  'ITERM_SESSION_ID',
+  'ITERM_PROFILE',
+  'KITTY_WINDOW_ID',
+  'WEZTERM_PANE',
+  'WT_SESSION',
+  'WT_PROFILE_ID',
+  'VTE_VERSION',
+  'KONSOLE_VERSION',
+];
+
+/** iTerm2 version whose capabilities the browser pane actually implements. */
+const SWARMIE_TERM_PROGRAM = 'iTerm.app';
+const SWARMIE_TERM_PROGRAM_VERSION = '3.5.6';
+
 export function buildSpawnEnv(extraExclude: string[] = []): Record<string, string> {
-  const exclude = new Set(['COLUMNS', 'LINES', 'NO_COLOR', 'NODE_DISABLE_COLORS', ...extraExclude]);
+  const exclude = new Set([
+    'COLUMNS',
+    'LINES',
+    'NO_COLOR',
+    'NODE_DISABLE_COLORS',
+    ...TERMINAL_IDENTITY_ENV,
+    ...extraExclude,
+  ]);
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v === undefined) continue;
@@ -224,6 +258,12 @@ export function buildSpawnEnv(extraExclude: string[] = []): Record<string, strin
   } else if (!env.COLORTERM) {
     env.COLORTERM = 'truecolor';
   }
+  // Inline images: the frontend decodes OSC 1337 File and paints it over the
+  // grid (terminalImages.ts), and answers `CSI 16 t` / `ReportCellSize` with
+  // the real cell size, so claiming an iTerm2 identity is accurate for what
+  // agents probe — and it is the only standardized signal they look at.
+  env.TERM_PROGRAM = SWARMIE_TERM_PROGRAM;
+  env.TERM_PROGRAM_VERSION = SWARMIE_TERM_PROGRAM_VERSION;
   return env;
 }
 

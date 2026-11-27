@@ -6,11 +6,13 @@ import type { FastifyInstance } from 'fastify';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-export async function setupStatic(app: FastifyInstance): Promise<void> {
+export async function setupStatic(
+  app: FastifyInstance,
+  webRoot = resolve(__dirname, '../../../dist/web'),
+): Promise<void> {
   // In production, serve built web assets from dist/web
   // In development, Vite dev server handles this
   // __dirname at runtime is dist/src/server/, go up 3 levels to project root
-  const webRoot = resolve(__dirname, '../../../dist/web');
 
   if (!existsSync(webRoot)) {
     // No built web assets — serve a minimal placeholder
@@ -32,11 +34,11 @@ export async function setupStatic(app: FastifyInstance): Promise<void> {
     cacheControl: false,
     // Vite emits content-hashed filenames under /assets, so those are safe to
     // cache forever. index.html (no hash) must stay revalidated.
-    setHeaders: (res, path) => {
+    setHeaders: (reply, path) => {
       if (/[.-][0-9a-zA-Z_]{8,}\.\w+(\.(br|gz))?$/.test(path) && !path.endsWith('index.html')) {
-        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        reply.header('Cache-Control', 'public, max-age=31536000, immutable');
       } else {
-        res.setHeader('Cache-Control', 'no-cache');
+        reply.header('Cache-Control', 'no-cache');
       }
     },
   });

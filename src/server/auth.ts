@@ -1,17 +1,15 @@
-import { createHash } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
+import type { WebSocket } from 'ws';
+import { hashPassword, isLegacyHash, isNewPassword, isPasswordHash, verifyPassword } from './password.js';
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import { loadConfig, saveConfig } from '../cli/config.js';
+import { loadConfig, replacePasswordHash } from '../cli/config.js';
 import { logObservabilityEvent, resolveRequestId } from './observability.js';
 
 const COOKIE_NAME = 'swarmie-auth';
 const WS_TOKEN_PROTOCOL_PREFIX = 'swarmie-token.';
 
-function hashPassword(pwd: string): string {
-  return createHash('sha256').update(pwd).digest('hex');
-}
-
 function parseCookies(header: string | undefined): Record<string, string> {
-  const cookies: Record<string, string> = {};
+  const cookies: Record<string, string> = Object.create(null);
   if (!header) return cookies;
   for (const part of header.split(';')) {
     const idx = part.indexOf('=');
@@ -86,10 +84,12 @@ const SETUP_HTML = `<!DOCTYPE html>
 <body>
   <div class="card">
     <h1>swarmie</h1>
-    <p class="subtitle">Set a password to protect your terminal</p>
+    <p class="subtitle">Set a password to protect your terminal. Enter the setup key printed in the server terminal.</p>
     <form id="form">
+      <label for="setup-key">Setup key</label>
+      <input type="password" id="setup-key" autocomplete="off" required>
       <label for="password">Password</label>
-      <input type="password" id="password" name="password" placeholder="Enter password (min 4 chars)" autofocus required>
+      <input type="password" id="password" name="password" placeholder="Enter password (min 12 chars)" autofocus required>
       <label for="confirm">Confirm password</label>
       <input type="password" id="confirm" name="confirm" placeholder="Confirm password" required>
       <button type="submit">Set Password</button>
@@ -102,8 +102,8 @@ const SETUP_HTML = `<!DOCTYPE html>
       const errEl = document.getElementById('error');
       const password = document.getElementById('password').value;
       const confirm = document.getElementById('confirm').value;
-      if (password.length < 4) {
-        errEl.textContent = 'Password must be at least 4 characters';
+      if (password.length < 12) {
+        errEl.textContent = 'Password must be at least 12 characters';
         errEl.style.display = 'block';
         return;
       }
@@ -115,7 +115,7 @@ const SETUP_HTML = `<!DOCTYPE html>
       const res = await fetch('/api/auth/setup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password }),
+        body: JSON.stringify({ password, setupKey: document.getElementById('setup-key').value }),
       });
       if (res.ok) {
         window.location.href = '/';
@@ -160,6 +160,7 @@ const LOGIN_HTML = `<!DOCTYPE html>
       if (res.ok) {
         window.location.href = '/';
       } else {
+        document.getElementById('error').textContent = (await res.json()).error || 'Login failed';
         document.getElementById('error').style.display = 'block';
       }
     });
@@ -184,7 +185,7 @@ const CHANGE_PASSWORD_HTML = `<!DOCTYPE html>
       <label for="current">Current password</label>
       <input type="password" id="current" name="current" autofocus required>
       <label for="password">New password</label>
-      <input type="password" id="password" name="password" placeholder="Min 4 characters" required>
+      <input type="password" id="password" name="password" placeholder="Min 12 characters" required>
       <label for="confirm">Confirm new password</label>
       <input type="password" id="confirm" name="confirm" required>
       <button type="submit">Change Password</button>
@@ -202,8 +203,8 @@ const CHANGE_PASSWORD_HTML = `<!DOCTYPE html>
       const current = document.getElementById('current').value;
       const password = document.getElementById('password').value;
       const confirm = document.getElementById('confirm').value;
-      if (password.length < 4) {
-        errEl.textContent = 'New password must be at least 4 characters';
+      if (password.length < 12) {
+        errEl.textContent = 'New password must be at least 12 characters';
         errEl.style.display = 'block';
         return;
       }
@@ -249,205 +250,255 @@ function sendHtmlRedirect(reply: FastifyReply, location: '/login' | '/setup'): v
 </html>`);
 }
 
-/**
- * Set up auth for the web dashboard.
- *
- * Two modes:
- * 1. CLI `--password` provided → use that directly
- * 2. No CLI password → check config for stored passwordHash.
- *    If none, show setup page. Once set, require login.
- */
-export function setupAuth(app: FastifyInstance, cliPassword?: string): void {
-  // Resolve the initial password hash
-  let passwordHash: string | undefined;
+export interface AuthOptions {
+  /** Explicit opt-in for an encrypted VPN or other externally protected HTTP link. */
+  allowInsecureHttp?: boolean;
+}
 
-  if (cliPassword) {
-    passwordHash = hashPassword(cliPassword);
-  } else {
-    const config = loadConfig();
-    passwordHash = config.passwordHash;
-    if (!passwordHash) {
-      console.error('[swarmie] Warning: No password set, please visit browser to set password');
-    }
+export interface AuthHandle {
+  bindSocket(request: FastifyRequest, socket: WebSocket): boolean;
+  isAuthorized(request: FastifyRequest): boolean;
+}
+
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_SESSIONS = 256;
+const ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
+const MAX_ATTEMPT_ADDRESSES = 1024;
+
+function sameOrigin(request: FastifyRequest): boolean {
+  const origin = request.headers.origin;
+  if (!origin) return request.headers['sec-fetch-site'] !== 'cross-site';
+  try {
+    const parsed = new URL(origin);
+    return parsed.origin === origin && origin === new URL(`${request.protocol}://${request.host}`).origin;
+  } catch {
+    return false;
   }
+}
 
-  // Setup page (only when no password is configured yet)
-  app.get('/setup', async (_request: FastifyRequest, reply: FastifyReply) => {
-    if (passwordHash) {
-      sendHtmlRedirect(reply, '/login');
-      return;
-    }
-    reply.type('text/html').send(SETUP_HTML);
-  });
+function isLoopback(ip: string): boolean {
+  return ip === '::1' || /^(?:127\.|::ffff:127\.)/.test(ip);
+}
 
-  // Setup endpoint — set initial password
-  app.post('/api/auth/setup', async (request: FastifyRequest, reply: FastifyReply) => {
-    if (passwordHash) {
-      reply.status(403).send({ error: 'Password already set' });
-      return;
-    }
-    const body = request.body as { password?: string } | null;
-    const pwd = body?.password;
-    if (!pwd || pwd.length < 4) {
-      reply.status(400).send({ error: 'Password must be at least 4 characters' });
-      return;
-    }
-    passwordHash = hashPassword(pwd);
-    // Persist to config
-    const config = loadConfig();
-    config.passwordHash = passwordHash;
-    saveConfig(config);
-    console.error('[swarmie] Password has been set');
-    // Set auth cookie
-    reply
-      .header('Set-Cookie', `${COOKIE_NAME}=${passwordHash}; HttpOnly; Path=/; SameSite=Lax`)
-      .send({ ok: true });
-  });
+export async function setupAuth(app: FastifyInstance, cliPassword?: string, options: AuthOptions = {}): Promise<AuthHandle> {
+  if (cliPassword !== undefined && !isNewPassword(cliPassword)) {
+    throw new Error('CLI password must contain at least 12 characters and at most 1024 bytes');
+  }
+  let storedHash = loadConfig().passwordHash;
+  let passwordHash = cliPassword !== undefined ? await hashPassword(cliPassword) : storedHash;
+  if (passwordHash !== undefined && !isPasswordHash(passwordHash)) {
+    throw new Error('Invalid stored password hash; refusing to reset authentication');
+  }
+  let setupKey = passwordHash ? undefined : randomBytes(24).toString('hex');
+  if (setupKey) console.error(`[swarmie] Initial setup key: ${setupKey} (enter it on /setup)`);
+  let setupPending = false;
+  let activeVerifications = 0;
+  let globalAttempts = { count: 0, resetAt: 0 };
+  const attempts = new Map<string, { count: number; resetAt: number }>();
+  const sessions = new Map<string, { expiresAt: number; sockets: Set<WebSocket>; timer: ReturnType<typeof setTimeout> }>();
+  const requestTokens = new WeakMap<FastifyRequest, string>();
 
-  // Login page
-  app.get('/login', async (_request: FastifyRequest, reply: FastifyReply) => {
-    if (!passwordHash) {
-      sendHtmlRedirect(reply, '/setup');
-      return;
+  const revoke = (token: string) => {
+    const session = sessions.get(token);
+    if (!session) return;
+    sessions.delete(token);
+    clearTimeout(session.timer);
+    for (const socket of session.sockets) {
+      socket.close(4001, 'Authentication expired; sign in again');
+      const timer = setTimeout(() => socket.terminate(), 1000);
+      timer.unref();
+      socket.once('close', () => clearTimeout(timer));
     }
-    reply.type('text/html').send(LOGIN_HTML);
-  });
-
-  // Login endpoint
-  app.post('/api/auth', async (request: FastifyRequest, reply: FastifyReply) => {
-    const requestId = resolveRequestId(request);
-    if (!passwordHash) {
-      reply.status(400).send({
-        error: 'No password configured',
-        request_id: requestId,
-        session_id: null,
-        error_code: 'AUTH_PASSWORD_NOT_CONFIGURED',
-      });
-      return;
-    }
-    const body = request.body as { password?: string } | null;
-    if (body?.password && hashPassword(body.password) === passwordHash) {
-      reply
-        .header('Set-Cookie', `${COOKIE_NAME}=${passwordHash}; HttpOnly; Path=/; SameSite=Lax`)
-        .send({ ok: true, token: passwordHash });
-    } else {
-      logObservabilityEvent('auth.login.failed', {
-        level: 'warn',
-        requestId,
-        sessionId: null,
-        errorCode: 'AUTH_INVALID_PASSWORD',
-      });
-      reply.status(401).send({
-        error: 'Invalid password',
-        request_id: requestId,
-        session_id: null,
-        error_code: 'AUTH_INVALID_PASSWORD',
-      });
-    }
-  });
-
-  // Change password page (requires auth — handled by the hook below)
-  app.get('/change-password', async (_request: FastifyRequest, reply: FastifyReply) => {
-    reply.type('text/html').send(CHANGE_PASSWORD_HTML);
-  });
-
-  // Change password endpoint
-  app.post('/api/auth/change-password', async (request: FastifyRequest, reply: FastifyReply) => {
-    if (!passwordHash) {
-      reply.status(400).send({ error: 'No password configured' });
-      return;
-    }
-    const body = request.body as { current?: string; password?: string } | null;
-    if (!body?.current || hashPassword(body.current) !== passwordHash) {
-      reply.status(401).send({ error: 'Current password is incorrect' });
-      return;
-    }
-    const newPwd = body.password;
-    if (!newPwd || newPwd.length < 4) {
-      reply.status(400).send({ error: 'New password must be at least 4 characters' });
-      return;
-    }
-    passwordHash = hashPassword(newPwd);
-    const config = loadConfig();
-    config.passwordHash = passwordHash;
-    saveConfig(config);
-    console.error('[swarmie] Password has been changed');
-    reply
-      .header('Set-Cookie', `${COOKIE_NAME}=${passwordHash}; HttpOnly; Path=/; SameSite=Lax`)
-      .send({ ok: true });
-  });
-
-  // Auth check hook
-  app.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
-    const requestId = resolveRequestId(request);
-    const url = request.url;
-
-    // Always allow auth-related routes and CORS preflight
-    if (request.method === 'OPTIONS' || url === '/login' || url === '/setup' || url.startsWith('/api/auth') || url === '/favicon.ico') {
-      return;
-    }
-
-    // No password configured yet → redirect to setup
-    if (!passwordHash) {
-      if (url.startsWith('/api/') || url.startsWith('/ws')) {
-        logObservabilityEvent('auth.failed', {
-          level: 'warn',
-          requestId,
-          sessionId: null,
-          errorCode: 'AUTH_PASSWORD_NOT_CONFIGURED',
-          details: { path: url, method: request.method },
-        });
-        reply.status(401).send({
-          error: 'Password not configured. Visit /setup first.',
-          request_id: requestId,
-          session_id: null,
-          error_code: 'AUTH_PASSWORD_NOT_CONFIGURED',
-        });
-      } else {
-        sendHtmlRedirect(reply, '/setup');
+  };
+  const validToken = (token: string | undefined): token is string => {
+    if (!refreshPassword()) return false;
+    if (!token) return false;
+    const session = sessions.get(token);
+    if (!session) return false;
+    if (session.expiresAt <= Date.now()) { revoke(token); return false; }
+    return true;
+  };
+  // Check on requests and incoming WS messages; poll as well to close idle sockets.
+  // A missing/corrupt credential file after setup must never reopen setup or keep
+  // an old login alive. CLI overrides also yield to subsequent shared changes.
+  const refreshPassword = (): boolean => {
+    try {
+      const next = loadConfig().passwordHash;
+      if ((next !== undefined && !isPasswordHash(next)) || (storedHash !== undefined && next === undefined)) {
+        throw new Error('Invalid shared credentials');
       }
-      return;
-    }
-
-    // Check cookie
-    const cookies = parseCookies(request.headers.cookie);
-    const token = cookies[COOKIE_NAME];
-
-    if (token === passwordHash) {
-      return;
-    }
-
-    // Check Authorization header (for cross-origin remote connections)
-    const authHeader = request.headers.authorization;
-    if (authHeader?.startsWith('Bearer ') && authHeader.slice(7) === passwordHash) {
-      return;
-    }
-
-    // Check WebSocket sub-protocol token (non-URL transport)
-    if (url.startsWith('/ws')) {
-      const protocolToken = parseWebSocketProtocolToken(request.headers['sec-websocket-protocol']);
-      if (protocolToken === passwordHash) {
-        return;
+      if (next !== storedHash) {
+        storedHash = next;
+        passwordHash = next;
+        setupKey = undefined;
+        for (const token of sessions.keys()) revoke(token);
       }
+      return true;
+    } catch {
+      for (const token of sessions.keys()) revoke(token);
+      return false;
     }
+  };
+  const refreshTimer = setInterval(refreshPassword, 500);
+  refreshTimer.unref();
+  const issueSession = (request: FastifyRequest, reply: FastifyReply) => {
+    if (sessions.size >= MAX_SESSIONS) revoke(sessions.keys().next().value!);
+    const token = randomBytes(32).toString('hex');
+    const expiresAt = Date.now() + SESSION_TTL_MS;
+    const timer = setTimeout(() => revoke(token), SESSION_TTL_MS);
+    timer.unref();
+    sessions.set(token, { expiresAt, sockets: new Set(), timer });
+    // Remote dashboards authenticate explicitly; they must never set/use ambient cookies.
+    if (sameOrigin(request)) {
+      reply.header('Set-Cookie', `${COOKIE_NAME}=${token}; HttpOnly; Path=/; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}${request.protocol === 'https' ? '; Secure' : ''}`);
+    }
+    return { ok: true, token, expiresAt };
+  };
+  const persistPassword = (hash: string): boolean => {
+    if (!replacePasswordHash(storedHash, hash)) { refreshPassword(); return false; }
+    storedHash = hash;
+    passwordHash = hash;
+    return true;
+  };
+  const limited = (request: FastifyRequest, reply: FastifyReply): boolean => {
+    const now = Date.now();
+    for (const [ip, entry] of attempts) if (entry.resetAt <= now) attempts.delete(ip);
+    if (globalAttempts.resetAt <= now) globalAttempts = { count: 0, resetAt: now + 60_000 };
+    let entry = attempts.get(request.ip);
+    if (!entry && attempts.size < MAX_ATTEMPT_ADDRESSES) {
+      entry = { count: 0, resetAt: now + ATTEMPT_WINDOW_MS };
+      attempts.set(request.ip, entry);
+    }
+    if (!entry || entry.count >= 10 || globalAttempts.count >= 100 || activeVerifications >= 4) {
+      const resetAt = entry?.count && entry.count >= 10 ? entry.resetAt : globalAttempts.resetAt;
+      reply.code(429).header('Retry-After', Math.max(1, Math.ceil((resetAt - now) / 1000)))
+        .send({ error: 'Too many authentication attempts. Try again later.' });
+      return true;
+    }
+    entry.count++;
+    globalAttempts.count++;
+    return false;
+  };
+  const invalidPassword = (request: FastifyRequest, reply: FastifyReply) => {
+    const requestId = resolveRequestId(request);
+    logObservabilityEvent('auth.login.failed', { level: 'warn', requestId, sessionId: null, errorCode: 'AUTH_INVALID_PASSWORD' });
+    return reply.code(401).send({ error: 'Invalid password', request_id: requestId, session_id: null, error_code: 'AUTH_INVALID_PASSWORD' });
+  };
+  const publicPaths = new Set(['/login', '/setup', '/api/auth', '/api/auth/setup', '/favicon.ico']);
 
-    // Unauthenticated
-    if (url.startsWith('/api/') || url.startsWith('/ws')) {
-      logObservabilityEvent('auth.failed', {
-        level: 'warn',
-        requestId,
-        sessionId: null,
-        errorCode: 'AUTH_UNAUTHORIZED',
-        details: { path: url, method: request.method },
-      });
-      reply.status(401).send({
-        error: 'Unauthorized',
-        request_id: requestId,
-        session_id: null,
-        error_code: 'AUTH_UNAUTHORIZED',
-      });
-    } else {
-      sendHtmlRedirect(reply, '/login');
+  app.addHook('onRequest', async (request, reply) => {
+    const path = request.url.split('?')[0];
+    reply.header('Referrer-Policy', 'no-referrer').header('X-Content-Type-Options', 'nosniff')
+      .header('X-Frame-Options', 'DENY').header('Content-Security-Policy', "frame-ancestors 'none'");
+    if (path.startsWith('/api/') || publicPaths.has(path) || path === '/change-password') {
+      reply.header('Cache-Control', 'no-store');
     }
+    if (request.method === 'OPTIONS') return;
+    if (!refreshPassword()) return reply.code(503).send({ error: 'Authentication configuration unavailable' });
+    // Forwarded headers are ignored unless createServer explicitly trusts a local proxy.
+    if (request.protocol !== 'https' && !isLoopback(request.ip) && !options.allowInsecureHttp) {
+      return reply.code(403).send({ error: 'Remote access requires HTTPS. Use an HTTPS proxy or an SSH tunnel. For an encrypted VPN, explicitly set SWARMIE_ALLOW_INSECURE_HTTP=1.' });
+    }
+    // Login accepts a password from remote dashboards, never an ambient cookie.
+    if (path === '/api/auth' && request.method === 'POST' && !sameOrigin(request)
+        && !request.headers['content-type']?.toLowerCase().startsWith('application/json')) {
+      return reply.code(403).send({ error: 'Cross-origin login requires JSON' });
+    }
+    if (publicPaths.has(path)) return;
+
+    const bearer = request.headers.authorization?.startsWith('Bearer ') ? request.headers.authorization.slice(7) : undefined;
+    const protocol = path === '/ws' ? parseWebSocketProtocolToken(request.headers['sec-websocket-protocol']) ?? undefined : undefined;
+    const cookie = sameOrigin(request) ? parseCookies(request.headers.cookie)[COOKIE_NAME] : undefined;
+    const token = [bearer, protocol, cookie].find(validToken);
+    if (token) { requestTokens.set(request, token); return; }
+
+    if (path.startsWith('/api/') || path === '/ws') {
+      const requestId = resolveRequestId(request);
+      const errorCode = passwordHash ? 'AUTH_UNAUTHORIZED' : 'AUTH_PASSWORD_NOT_CONFIGURED';
+      logObservabilityEvent('auth.failed', { level: 'warn', requestId, sessionId: null, errorCode, details: { path, method: request.method } });
+      return reply.code(401).send({ error: passwordHash ? 'Unauthorized' : 'Password not configured. Visit /setup first.', request_id: requestId, session_id: null, error_code: errorCode });
+    }
+    sendHtmlRedirect(reply, passwordHash ? '/login' : '/setup');
   });
+
+  app.get('/setup', async (_request, reply) => {
+    if (passwordHash) return sendHtmlRedirect(reply, '/login');
+    return reply.type('text/html').send(SETUP_HTML);
+  });
+  app.post('/api/auth/setup', { bodyLimit: 4096 }, async (request, reply) => {
+    if (passwordHash || setupPending) return reply.code(403).send({ error: 'Password already set or setup in progress' });
+    if (!sameOrigin(request)) return reply.code(403).send({ error: 'Setup requires the same origin' });
+    if (limited(request, reply)) return;
+    const body = request.body as { password?: unknown; setupKey?: unknown } | null;
+    if (!setupKey || body?.setupKey !== setupKey) return reply.code(403).send({ error: 'Invalid setup key. Check the server terminal.' });
+    if (!isNewPassword(body.password)) return reply.code(400).send({ error: 'Password must contain at least 12 characters and at most 1024 bytes' });
+    setupPending = true;
+    activeVerifications++;
+    try {
+      const hash = await hashPassword(body.password);
+      if (!refreshPassword() || passwordHash || !persistPassword(hash)) {
+        return reply.code(409).send({ error: 'Authentication changed. Reload and sign in again.' });
+      }
+      setupKey = undefined;
+      return issueSession(request, reply);
+    } finally { setupPending = false; activeVerifications--; }
+  });
+  app.get('/login', async (_request, reply) => {
+    if (!passwordHash) return sendHtmlRedirect(reply, '/setup');
+    return reply.type('text/html').send(LOGIN_HTML);
+  });
+  app.post('/api/auth', { bodyLimit: 4096 }, async (request, reply) => {
+    if (limited(request, reply)) return;
+    const originalHash = passwordHash;
+    if (!originalHash) return reply.code(400).send({ error: 'No password configured' });
+    const body = request.body as { password?: unknown } | null;
+    activeVerifications++;
+    try {
+      if (!await verifyPassword(body?.password, originalHash) || !refreshPassword() || passwordHash !== originalHash) return invalidPassword(request, reply);
+      if (isLegacyHash(originalHash)) {
+        const upgraded = await hashPassword(body!.password as string);
+        if (!refreshPassword() || passwordHash !== originalHash || !persistPassword(upgraded)) return invalidPassword(request, reply);
+      }
+      return issueSession(request, reply);
+    } finally { activeVerifications--; }
+  });
+  app.get('/change-password', async (_request, reply) => reply.type('text/html').send(CHANGE_PASSWORD_HTML));
+  app.post('/api/auth/change-password', { bodyLimit: 4096 }, async (request, reply) => {
+    if (limited(request, reply)) return;
+    const body = request.body as { current?: unknown; password?: unknown } | null;
+    const originalHash = passwordHash!;
+    activeVerifications++;
+    try {
+      if (!await verifyPassword(body?.current, originalHash) || !refreshPassword() || passwordHash !== originalHash) return invalidPassword(request, reply);
+      if (!isNewPassword(body?.password)) return reply.code(400).send({ error: 'Password must contain at least 12 characters and at most 1024 bytes' });
+      const nextHash = await hashPassword(body.password);
+      if (!refreshPassword() || passwordHash !== originalHash || !persistPassword(nextHash)) return invalidPassword(request, reply);
+      for (const token of sessions.keys()) revoke(token);
+      return issueSession(request, reply);
+    } finally { activeVerifications--; }
+  });
+  app.post('/api/auth/logout', async (request, reply) => {
+    revoke(requestTokens.get(request)!);
+    if (sameOrigin(request)) reply.header('Set-Cookie', `${COOKIE_NAME}=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0${request.protocol === 'https' ? '; Secure' : ''}`);
+    return { ok: true };
+  });
+  app.addHook('onClose', async () => {
+    clearInterval(refreshTimer);
+    for (const session of sessions.values()) {
+      clearTimeout(session.timer);
+      for (const socket of session.sockets) socket.terminate();
+    }
+    sessions.clear();
+  });
+  return {
+    isAuthorized: (request) => validToken(requestTokens.get(request)),
+    bindSocket: (request, socket) => {
+      const token = requestTokens.get(request);
+      if (!validToken(token)) { socket.close(4001, 'Authentication expired'); return false; }
+      const session = sessions.get(token)!;
+      session.sockets.add(socket);
+      socket.once('close', () => session.sockets.delete(socket));
+      return true;
+    },
+  };
 }

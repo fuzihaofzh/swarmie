@@ -1,7 +1,7 @@
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, chmodSync, renameSync, unlinkSync, openSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 export interface SwarmieConfig {
   port: number;
@@ -22,8 +22,9 @@ const DEFAULT_CONFIG: SwarmieConfig = {
 
 export function ensureConfigDir(): string {
   if (!existsSync(CONFIG_DIR)) {
-    mkdirSync(CONFIG_DIR, { recursive: true });
+    mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
   }
+  if (process.platform !== 'win32') chmodSync(CONFIG_DIR, 0o700);
   return CONFIG_DIR;
 }
 
@@ -34,22 +35,50 @@ export function loadConfig(): SwarmieConfig {
     return { ...DEFAULT_CONFIG };
   }
 
-  try {
-    const raw = readFileSync(CONFIG_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<SwarmieConfig>;
-    return { ...DEFAULT_CONFIG, ...parsed };
-  } catch {
-    return { ...DEFAULT_CONFIG };
+  if (process.platform !== 'win32') chmodSync(CONFIG_FILE, 0o600);
+  const parsed = JSON.parse(readFileSync(CONFIG_FILE, 'utf-8')) as Partial<SwarmieConfig>;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+      || (parsed.passwordHash !== undefined && typeof parsed.passwordHash !== 'string')) {
+    throw new Error('Invalid Swarmie config; refusing to reset authentication');
   }
+  return { ...DEFAULT_CONFIG, ...parsed };
 }
 
 export function saveConfig(config: SwarmieConfig): void {
   ensureConfigDir();
-  writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf-8');
+  const temporary = join(CONFIG_DIR, `.config-${randomUUID()}.tmp`);
+  try {
+    writeFileSync(temporary, JSON.stringify(config, null, 2), { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
+    renameSync(temporary, CONFIG_FILE);
+  } finally {
+    if (existsSync(temporary)) unlinkSync(temporary);
+  }
 }
 
 export function getConfigDir(): string {
   return CONFIG_DIR;
+}
+
+/** Compare and replace under a cross-process lock, including concurrent first setup. */
+export function replacePasswordHash(expected: string | undefined, next: string): boolean {
+  ensureConfigDir();
+  const lockPath = join(CONFIG_DIR, 'password-update.lock');
+  let fd: number;
+  try {
+    fd = openSync(lockPath, 'wx', 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw error;
+  }
+  try {
+    const config = loadConfig();
+    if (config.passwordHash !== expected) return false;
+    saveConfig({ ...config, passwordHash: next });
+    return true;
+  } finally {
+    closeSync(fd);
+    unlinkSync(lockPath);
+  }
 }
 
 export function getSocketPath(port: number): string {

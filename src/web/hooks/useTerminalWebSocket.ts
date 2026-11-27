@@ -322,11 +322,12 @@ export function useTerminalWebSocket(sessionId: string, isActive: boolean) {
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         if (disposed || wsRef.current !== ws) return;
         clearTimers();
         wsRef.current = null;
         subscribedRef.current = false;
+        if (event.code === 4001) return;
         reconnectTimerRef.current = setTimeout(connect, 2000);
       };
 

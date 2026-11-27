@@ -1,7 +1,7 @@
 // Electron main process for Swarmie desktop app
 // Replaces SwarmieApp.swift (WKWebView) with Chromium-based window
 
-const { app, BrowserWindow, Menu, shell } = require('electron');
+const { app, BrowserWindow, Menu, shell, dialog, clipboard } = require('electron');
 const { spawn, execSync } = require('child_process');
 const path = require('path');
 const net = require('net');
@@ -172,7 +172,28 @@ function startServer(root) {
   });
 
   serverProcess.stdout.on('data', (d) => console.log('[swarmie-server]', d.toString().trimEnd()));
-  serverProcess.stderr.on('data', (d) => console.log('[swarmie-server]', d.toString().trimEnd()));
+  let setupOutput = '';
+  let setupKeyShown = false;
+  serverProcess.stderr.on('data', (d) => {
+    const message = d.toString();
+    console.log('[swarmie-server]', message.trimEnd());
+    if (setupKeyShown) return;
+    setupOutput = (setupOutput + message).slice(-2048);
+    const setupKey = /Initial setup key: ([a-f0-9]{48}) \(/.exec(setupOutput)?.[1];
+    if (!setupKey) return;
+    setupKeyShown = true;
+    setupOutput = '';
+    // Desktop launches have no visible terminal; keep the bootstrap secret in
+    // the native UI instead of making it available from an unauthenticated URL.
+    void dialog.showMessageBox(mainWindow, {
+      type: 'info',
+      title: 'Swarmie setup',
+      message: 'Set up your terminal password',
+      detail: `Paste this one-time key into the setup page:\n\n${setupKey}`,
+      buttons: ['Copy setup key', 'Close'],
+      defaultId: 0,
+    }).then(({ response }) => { if (response === 0) clipboard.writeText(setupKey); });
+  });
   serverProcess.on('exit', (code) => console.log('[swarmie-server] exited with code', code));
 
   return true;

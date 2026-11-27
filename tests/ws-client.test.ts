@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import WebSocket from 'ws';
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
@@ -7,10 +6,11 @@ import { RemoteAdapter } from '../src/adapters/remote.js';
 import { SessionManager } from '../src/session/manager.js';
 import { createServer } from '../src/server/index.js';
 import { isLoopbackAddress } from '../src/server/websocket.js';
+import { getConfigDir } from '../src/cli/config.js';
 
 const TEST_PASSWORD = 'ws-test-secret';
-const WS_TOKEN = createHash('sha256').update(TEST_PASSWORD).digest('hex');
-const WS_PROTOCOL = `swarmie-token.${WS_TOKEN}`;
+let WS_TOKEN: string;
+let WS_PROTOCOL: string;
 
 function parseObservabilityLogs(calls: unknown[][]): Array<Record<string, unknown>> {
   const parsed: Array<Record<string, unknown>> = [];
@@ -97,6 +97,12 @@ describe('WebSocket observability', () => {
     const server = await createServer(manager, { port: 0, password: TEST_PASSWORD });
     wsUrl = `${server.address.replace(/^http/, 'ws')}/ws`;
     serverClose = server.close;
+    const login = await fetch(`${server.address}/api/auth`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: TEST_PASSWORD }),
+    });
+    expect(login.status).toBe(200);
+    WS_TOKEN = (await login.json()).token;
+    WS_PROTOCOL = `swarmie-token.${WS_TOKEN}`;
   });
 
   afterAll(async () => {
@@ -694,7 +700,7 @@ describe('WebSocket observability', () => {
     if (result.mode === 'remote-clipboard') {
       expect(written).toBe('\x16');
     } else {
-      expect(written).toContain('.swarmie');
+      expect(written).toContain(getConfigDir());
       expect(written).toContain('clipboard');
     }
     if (result.path) rmSync(result.path, { force: true });

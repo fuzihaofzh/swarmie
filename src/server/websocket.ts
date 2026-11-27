@@ -8,6 +8,8 @@ import type { BaseAdapter } from '../adapters/base.js';
 import { logObservabilityEvent, resolveRequestId } from './observability.js';
 import { syncClipboardImageToRemote } from './clipboard.js';
 import * as PROF from './profile.js';
+import type { AuthHandle } from './auth.js';
+import { isWSMessage, type WSMessage } from './ws-validation.js';
 
 /**
  * hrtime of the most recent keystroke per session. Profiling only — lets
@@ -15,11 +17,6 @@ import * as PROF from './profile.js';
  * measured entirely server-side (no client clock involved).
  */
 const lastInputAtNs = new Map<string, bigint>();
-
-interface WSMessage {
-  type: string;
-  [key: string]: unknown;
-}
 
 const BROWSER_MESSAGE_TYPES = new Set([
   'subscribe',
@@ -114,7 +111,7 @@ function buildRawResyncFrame(
   return { frame, payload, offsetEnd: tail.offsetEnd };
 }
 
-export function setupWebSocket(app: FastifyInstance, manager: SessionManager): WebSocketHandle {
+export function setupWebSocket(app: FastifyInstance, manager: SessionManager, auth: AuthHandle): WebSocketHandle {
   const clients = new Set<WebSocket>();
   const dashboardClients = new Set<WebSocket>();
   const subscriptions = new Map<WebSocket, Set<string>>(); // ws -> set of sessionIds
@@ -283,6 +280,7 @@ export function setupWebSocket(app: FastifyInstance, manager: SessionManager): W
   }, LAG_SAMPLE_MS);
 
   app.get('/ws', { websocket: true }, (socket, request) => {
+    if (!auth.bindSocket(request, socket)) return;
     const requestId = resolveRequestId(request);
     clients.add(socket);
     subscriptions.set(socket, new Set());
@@ -319,7 +317,11 @@ export function setupWebSocket(app: FastifyInstance, manager: SessionManager): W
     // CLI clients will send 'register' first, so we use a microtask delay.
     const listTimer = isTerminalSocket ? undefined : setTimeout(ensureSessionList, 50);
 
-    socket.on('message', (raw: Buffer | string) => {
+    const handleIncomingMessage = (raw: Buffer | string) => {
+      if (!auth.isAuthorized(request)) {
+        socket.close(4001, 'Authentication expired; sign in again');
+        return;
+      }
       lastSeen.set(socket, Date.now());
       const socketRequestId = socketRequestIds.get(socket) ?? requestId;
       let parsed: unknown;
@@ -409,6 +411,16 @@ export function setupWebSocket(app: FastifyInstance, manager: SessionManager): W
         if (size) send(socket, { type: 'terminal:size', sessionId: msg.sessionId, ...size });
       }
       handleMessage(socket, msg, manager, subscriptions, dashboardClients, recordClientSize, isTerminalSocket, clientIsLoopback);
+    };
+    socket.on('message', (raw: Buffer | string) => {
+      try {
+        handleIncomingMessage(raw);
+      } catch {
+        logObservabilityEvent('ws.handler_failed', {
+          level: 'error', requestId, errorCode: 'WS_HANDLER_FAILED',
+        });
+        socket.close(1011, 'Message processing failed');
+      }
     });
 
     socket.on('close', () => {
@@ -965,7 +977,10 @@ function handleMessage(
       break;
     }
     case 'clipboard:image': {
-      void handleClipboardImage(socket, msg, manager, clientIsLoopback);
+      void handleClipboardImage(socket, msg, manager, clientIsLoopback).catch(() => {
+        send(socket, { type: 'clipboard:image:result', sessionId: msg.sessionId, ok: false,
+          mode: 'error', error: 'Clipboard operation failed' });
+      });
       break;
     }
     case 'set:autoApprove': {
@@ -1265,9 +1280,4 @@ function handleRemoteEvent(
 
   const remoteAdapter = getRemoteAdapter(manager, event.sessionId);
   remoteAdapter?.pushEvent(event);
-}
-
-function isWSMessage(value: unknown): value is WSMessage {
-  if (!value || typeof value !== 'object') return false;
-  return typeof (value as { type?: unknown }).type === 'string';
 }

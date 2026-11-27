@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
@@ -9,9 +8,9 @@ import { RemoteAdapter } from '../src/adapters/remote.js';
 import { createServer } from '../src/server/index.js';
 import { resolveSessionWorkingDirectory } from '../src/server/routes.js';
 
-const TEST_PASSWORD = 'test-secret';
-const AUTH_TOKEN = createHash('sha256').update(TEST_PASSWORD).digest('hex');
-const AUTH_COOKIE = `swarmie-auth=${AUTH_TOKEN}`;
+const TEST_PASSWORD = 'server-test-secret';
+let AUTH_TOKEN: string;
+let AUTH_COOKIE: string;
 const RECORDING_FIXTURE_ID = `recording-${Date.now()}`;
 const LEGIT_RECORDING_FILENAME = `${RECORDING_FIXTURE_ID}.jsonl`;
 const OUTSIDE_RECORDING_FILENAME = `outside-${RECORDING_FIXTURE_ID}.jsonl`;
@@ -50,6 +49,12 @@ beforeAll(async () => {
   const server = await createServer(manager, { port: 0, password: TEST_PASSWORD }); // random port
   baseUrl = server.address;
   serverClose = server.close;
+  const login = await fetch(`${baseUrl}/api/auth`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: TEST_PASSWORD }),
+  });
+  expect(login.status).toBe(200);
+  AUTH_TOKEN = (await login.json()).token;
+  AUTH_COOKIE = `swarmie-auth=${AUTH_TOKEN}`;
 
   const config = loadConfig();
   const configDir = getConfigDir();
@@ -357,7 +362,7 @@ describe('REST API', () => {
     expect(body.events).toEqual([]);
   });
 
-  it('GET /api/recordings/:filename blocks traversal and absolute path payloads with 404', async () => {
+  it('GET /api/recordings/:filename blocks traversal and absolute path payloads', async () => {
     const traversalPayloads = [
       `..%2F${OUTSIDE_RECORDING_FILENAME}`,
       `..%5C${OUTSIDE_RECORDING_FILENAME}`,
@@ -368,8 +373,10 @@ describe('REST API', () => {
     for (const payload of traversalPayloads) {
       const res = await fetch(`${baseUrl}/api/recordings/${payload}`, { headers: authHeaders() });
       const body = await res.json() as { error: string };
-      expect(res.status).toBe(404);
-      expect(body.error).toBe('Recording not found');
+      // Patched Fastify rejects overlong route parameters before the handler.
+      expect([404, 414]).toContain(res.status);
+      if (res.status === 404) expect(body.error).toBe('Recording not found');
+      expect(body).not.toHaveProperty('header');
     }
   });
 

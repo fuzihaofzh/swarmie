@@ -30,6 +30,38 @@ describe('adapter registry', () => {
     }
   });
 
+  it('does not leak the launch terminal identity into interactive PTYs', () => {
+    const keys = ['LC_TERMINAL', 'LC_TERMINAL_VERSION', 'ITERM_SESSION_ID', 'ITERM_PROFILE',
+      'KITTY_WINDOW_ID', 'WEZTERM_PANE', 'VTE_VERSION', 'WT_SESSION', 'WT_PROFILE_ID'];
+    const previous = new Map(keys.map(k => [k, process.env[k]]));
+    const previousProgram = process.env.TERM_PROGRAM;
+    const previousVersion = process.env.TERM_PROGRAM_VERSION;
+    try {
+      for (const k of keys) process.env[k] = 'leaked';
+      process.env.TERM_PROGRAM = 'WezTerm';
+      process.env.TERM_PROGRAM_VERSION = '20240101';
+      process.env.KEEP_ME = 'kept';
+
+      const env = buildSpawnEnv();
+      for (const k of keys) expect(env[k]).toBeUndefined();
+      // The pane advertises the identity it actually implements (inline images
+      // via OSC 1337), never the emulator Swarmie was launched from.
+      expect(env.TERM_PROGRAM).toBe('iTerm.app');
+      expect(env.TERM_PROGRAM_VERSION).toBe('3.5.6');
+      expect(env.KEEP_ME).toBe('kept');
+    } finally {
+      for (const [k, v] of previous) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      if (previousProgram === undefined) delete process.env.TERM_PROGRAM;
+      else process.env.TERM_PROGRAM = previousProgram;
+      if (previousVersion === undefined) delete process.env.TERM_PROGRAM_VERSION;
+      else process.env.TERM_PROGRAM_VERSION = previousVersion;
+      delete process.env.KEEP_ME;
+    }
+  });
+
   it('registers claude, codex, gemini', () => {
     const names = getAdapterNames();
     expect(names).toContain('claude');

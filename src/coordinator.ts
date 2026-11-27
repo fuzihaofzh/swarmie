@@ -178,9 +178,14 @@ async function startAsCoordinator(
 
     // Start recording if requested
     if (options.record) {
-      const config = loadConfig();
-      recorder = new SessionRecorder(config.recordDir, session);
-      console.error(`[swarmie] Recording to ${recorder.filePath}`);
+      try {
+        const config = loadConfig();
+        recorder = new SessionRecorder(config.recordDir, session);
+        console.error(`[swarmie] Recording to ${recorder.filePath}`);
+      } catch (error) {
+        await abortStartup();
+        throw error;
+      }
     }
   }
 
@@ -350,4 +355,3 @@ function isProcessRunning(pid: number): boolean {
     return false;
   }
 }
-
