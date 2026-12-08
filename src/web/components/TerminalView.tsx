@@ -7,6 +7,8 @@ import { CanvasAddon } from '@xterm/addon-canvas';
 import '@xterm/xterm/css/xterm.css';
 import { useUIStore } from '../hooks/useUI';
 import { TerminalImageLayer } from '../terminalImages';
+import { createTerminalLinkProvider, isTerminalLinkOpenModifier } from '../terminalLinks';
+import { openTerminalLink, openTerminalUri } from '../terminalLinkOpen';
 import { detectMath, renderMath, cellWidthOf, type MathItem } from '../latex';
 import { themes } from '../themes';
 import {
@@ -272,6 +274,8 @@ export function TerminalView({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchNotFound, setSearchNotFound] = useState(false);
+  const [linkNotice, setLinkNotice] = useState<string | null>(null);
+  const linkNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const isActiveRef = useRef(isActive);
   const activatedOnceRef = useRef(false);
@@ -340,6 +344,21 @@ export function TerminalView({
   const fontFamilyRef = useRef(fontFamily);
   const toolRef = useRef(tool);
 
+  // Brief, self-dismissing feedback when Cmd+click can't open its target
+  // (missing file, unreachable remote server, blocked protocol).
+  const showLinkNotice = useCallback((message: string) => {
+    const timer = linkNoticeTimerRef.current;
+    if (timer) {
+      clearTimeout(timer);
+      linkNoticeTimerRef.current = null;
+    }
+    setLinkNotice(message);
+    linkNoticeTimerRef.current = setTimeout(() => {
+      linkNoticeTimerRef.current = null;
+      setLinkNotice(null);
+    }, 4000);
+  }, []);
+
   // Report the space this viewer offers, separately from the shared PTY grid.
   // Reporting term.cols after applying the shared minimum would pin every
   // desktop to the phone's size even after that phone leaves.
@@ -406,6 +425,9 @@ export function TerminalView({
       initStartedRef.current = true;
 
       const t = themeRef.current;
+      const reportLinkError = (error: unknown) => {
+        showLinkNotice(error instanceof Error ? error.message : 'Failed to open link');
+      };
       const term = new Terminal({
         cursorBlink: true,
         fontSize: fontSizeRef.current,
@@ -417,11 +439,26 @@ export function TerminalView({
         macOptionIsMeta: false,
         scrollOnOutput: false,
         scrollback: TERMINAL_SCROLLBACK_LINES,
+        // OSC 8 hyperlinks normally demand a confirm() and open on plain click.
+        // Route them through the same Cmd/Ctrl+click path as detected links.
+        linkHandler: {
+          allowNonHttpProtocols: true,
+          activate: (event, text) => {
+            if (!isTerminalLinkOpenModifier(event)) return;
+            void openTerminalUri(text, sessionId).catch(reportLinkError);
+          },
+        },
       });
 
       const fitAddon = new FitAddon();
       term.loadAddon(fitAddon);
       term.open(el);
+
+      term.registerLinkProvider(createTerminalLinkProvider(term, {
+        onActivate: (match) => {
+          void openTerminalLink(match, sessionId).catch(reportLinkError);
+        },
+      }));
 
       // xterm.js has no graphics protocol: decode Kitty/iTerm2/Sixel image
       // sequences out of the byte stream and paint them over the grid.
@@ -760,6 +797,10 @@ export function TerminalView({
       if (reactivateRedrawRef.current) {
         clearTimeout(reactivateRedrawRef.current);
         reactivateRedrawRef.current = null;
+      }
+      if (linkNoticeTimerRef.current) {
+        clearTimeout(linkNoticeTimerRef.current);
+        linkNoticeTimerRef.current = null;
       }
       historyLoadingRef.current = false;
       capturedDuringLoadRef.current = [];
@@ -2210,6 +2251,9 @@ export function TerminalView({
             <button type="button" className="terminal-history-cancel" onMouseDown={(event) => event.preventDefault()} onClick={cancelHistoryLoad}>Cancel</button>
           )}
         </div>
+      )}
+      {linkNotice && (
+        <div className="terminal-link-notice" role="status">{linkNotice}</div>
       )}
       {(['start', 'end'] as const).map((which) => {
         const handle = touchSelection.handles[which];

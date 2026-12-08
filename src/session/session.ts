@@ -383,6 +383,11 @@ export class Session extends EventEmitter {
     this.adapter.redraw();
   }
 
+  /** Escape sequence repainting the current visible screen (server mirror). */
+  getScreenRepaint(): string {
+    return this.adapter.getScreenRepaint();
+  }
+
   kill(signal?: string): void {
     this.adapter.kill(signal);
   }

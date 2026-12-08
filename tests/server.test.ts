@@ -126,6 +126,33 @@ describe('REST API', () => {
     expect(body.sessions).toBe(1);
   });
 
+  it('POST /api/open-file rejects invalid and missing paths without spawning an opener', async () => {
+    const missingPath = await fetch(`${baseUrl}/api/open-file`, {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: '   ' }),
+    });
+    expect(missingPath.status).toBe(400);
+
+    const notFound = await fetch(`${baseUrl}/api/open-file`, {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: 'swarmie-missing-file.ts', cwd: '/tmp' }),
+    });
+    expect(notFound.status).toBe(404);
+    expect(await notFound.json()).toMatchObject({ path: '/tmp/swarmie-missing-file.ts' });
+
+    const homeShorthand = await fetch(`${baseUrl}/api/open-file`, {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: '~/swarmie-missing-home-file.ts', cwd: '/tmp' }),
+    });
+    expect(homeShorthand.status).toBe(404);
+    expect(await homeShorthand.json()).toMatchObject({
+      path: join(homedir(), 'swarmie-missing-home-file.ts'),
+    });
+  });
+
   it('GET / returns 302 with a helpful HTML body when unauthenticated', async () => {
     const res = await fetch(`${baseUrl}/`, { redirect: 'manual' });
     const body = await res.text();

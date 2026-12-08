@@ -25,6 +25,7 @@ Terminal-based AI agents are powerful, but managing many of them across machines
 - **Agent status at a glance** — See which agents are running, thinking, or waiting for input — right in the tab icon.
 - **Works with everything** — Claude Code, Codex, Gemini CLI, Oh My Pi, Aider, or plain `bash`. If it runs in a terminal, it works.
 - **Inline images** — Screenshots and diagrams drawn with iTerm2 (OSC 1337), Kitty or Sixel graphics render in the browser pane instead of leaving blank rows.
+- **Cmd/Ctrl+click links** — URLs and file paths in terminal output (`src/App.tsx:42`) open in a browser tab or the OS default app, like iTerm.
 - **Zero config** — `npm install -g swarmie && swarmie`. That's it.
 
 ## Install

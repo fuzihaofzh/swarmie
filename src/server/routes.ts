@@ -1,7 +1,7 @@
 import { readdirSync, statSync } from 'node:fs';
 import { join, resolve, dirname, relative, isAbsolute } from 'node:path';
 import { homedir, platform } from 'node:os';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import type { FastifyInstance } from 'fastify';
 import type { SessionManager } from '../session/manager.js';
 import { loadRecording } from '../session/replayer.js';
@@ -486,6 +486,63 @@ export function setupRoutes(app: FastifyInstance, manager: SessionManager): void
       return reply.status(204).send();
     }
   });
+
+  // Open a file or folder with the OS default application. Cmd+click on a
+  // file path in the web terminal posts here; iTerm does the same locally.
+  // Authenticated users already control a PTY, so this is not a new privilege
+  // boundary; the path is passed as an argv entry (never through a shell).
+  app.post<{ Body: { path?: unknown; cwd?: unknown } }>(
+    '/api/open-file',
+    { bodyLimit: 4096 },
+    async (request, reply) => {
+      const rawPath = typeof request.body?.path === 'string' ? request.body.path.trim() : '';
+      const rawCwd = typeof request.body?.cwd === 'string' ? request.body.cwd.trim() : '';
+      if (!rawPath || rawPath.length > 4096 || rawPath.includes('\0')) {
+        return reply.status(400).send({ error: 'Invalid path' });
+      }
+
+      const expandHome = (value: string): string => {
+        if (value === '~') return homedir();
+        if (value.startsWith('~/') || value.startsWith('~\\')) return resolve(homedir(), value.slice(2));
+        return value;
+      };
+      const base = rawCwd ? expandHome(rawCwd) : process.cwd();
+      const expandedPath = expandHome(rawPath);
+      const target = resolve(isAbsolute(expandedPath) ? expandedPath : resolve(base, expandedPath));
+
+      try {
+        statSync(target);
+      } catch {
+        return reply.status(404).send({ error: 'Path not found', path: target });
+      }
+
+      const os = platform();
+      const command = os === 'darwin' ? 'open' : os === 'win32' ? 'explorer.exe' : 'xdg-open';
+      // The opener detaches immediately; waiting for its exit code would hang
+      // until an app closes and Explorer reports non-zero even on success.
+      const openError = await new Promise<string | null>((resolveOpen) => {
+        const child = spawn(command, [target], { detached: true, stdio: 'ignore' });
+        child.once('error', (error) => resolveOpen(error.message));
+        child.once('spawn', () => {
+          child.unref();
+          resolveOpen(null);
+        });
+      });
+
+      if (openError) {
+        logObservabilityEvent('file.open.failed', {
+          level: 'warn',
+          requestId: resolveRequestId(request),
+          sessionId: null,
+          errorCode: 'FILE_OPEN_FAILED',
+          details: { path: target, command, error: openError },
+        });
+        return reply.status(500).send({ error: 'Failed to open path', path: target });
+      }
+
+      return reply.status(204).send();
+    },
+  );
 
   // Browse directories
   app.get<{ Querystring: { path?: string } }>('/api/browse', async (request) => {

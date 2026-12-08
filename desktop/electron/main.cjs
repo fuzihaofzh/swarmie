@@ -294,6 +294,16 @@ function createWindow() {
 
   mainWindow.on('closed', () => { mainWindow = null; });
 
+  // Cmd+click on a terminal URL should open the system browser (iTerm
+  // behavior), not a new Electron window. Everything else is denied too:
+  // the dashboard never needs an in-app popup.
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:/i.test(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
   return mainWindow;
 }
 

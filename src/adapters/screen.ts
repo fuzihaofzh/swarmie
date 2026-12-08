@@ -180,6 +180,66 @@ export class HeadlessScreen {
     }
   }
 
+  /**
+   * Escape sequence that repaints the visible screen exactly as this mirror
+   * has it: every row via absolute CUP + SGR runs, then the cursor position.
+   * Used after a resync tail — a tail that starts mid-stream cannot rebuild a
+   * TUI that only redraws changed cells, and a same-size resize sends no
+   * SIGWINCH (the kernel skips it), so the app would never repaint on its own.
+   * Never scrolls (absolute positioning, trailing blanks erased with EL), so
+   * the viewer's scrollback is untouched. Buffer-agnostic: paints the active
+   * buffer's rows without alt-screen toggles.
+   */
+  serializeViewport(): string {
+    try {
+      const buf = this.term.buffer.active as unknown as {
+        baseY: number;
+        cursorX: number;
+        cursorY: number;
+        getLine(y: number): HeadlessLine | undefined;
+        getNullCell(): HeadlessCell;
+      };
+      const cell = buf.getNullCell();
+      let out = '\x1b[0m';
+      for (let row = 0; row < this._rows; row++) {
+        out += `\x1b[${row + 1};1H`;
+        const line = buf.getLine(buf.baseY + row);
+        if (!line) {
+          out += '\x1b[0m\x1b[K';
+          continue;
+        }
+        // Last cell that must be written explicitly; everything after it is
+        // a default blank and is cleared with one EL.
+        let last = -1;
+        for (let x = Math.min(line.length, this._cols) - 1; x >= 0; x--) {
+          if (!line.getCell(x, cell)) continue;
+          const chars = cell.getChars();
+          if ((chars !== '' && chars !== ' ') || !cell.isBgDefault() || cell.isInverse()
+            || cell.isUnderline() || cell.isStrikethrough() || cell.isOverline()) {
+            last = x;
+            break;
+          }
+        }
+        let sgr = '0';
+        for (let x = 0; x <= last; x++) {
+          if (!line.getCell(x, cell)) continue;
+          if (cell.getWidth() === 0) continue; // right half of a wide char
+          const next = cellSgr(cell);
+          if (next !== sgr) {
+            out += `\x1b[${next}m`;
+            sgr = next;
+          }
+          out += cell.getChars() || ' ';
+        }
+        out += '\x1b[0m\x1b[K';
+      }
+      out += `\x1b[${buf.cursorY + 1};${buf.cursorX + 1}H`;
+      return out;
+    } catch {
+      return '';
+    }
+  }
+
   get cols(): number { return this._cols; }
   get rows(): number { return this._rows; }
 
@@ -190,6 +250,57 @@ export class HeadlessScreen {
       // Ignore cleanup failures from an already-corrupt headless terminal.
     }
   }
+}
+
+interface HeadlessCell {
+  getWidth(): number;
+  getChars(): string;
+  getFgColor(): number;
+  getBgColor(): number;
+  isFgRGB(): boolean;
+  isBgRGB(): boolean;
+  isFgPalette(): boolean;
+  isBgPalette(): boolean;
+  isBgDefault(): boolean;
+  isBold(): number;
+  isItalic(): number;
+  isDim(): number;
+  isUnderline(): number;
+  isBlink(): number;
+  isInverse(): number;
+  isInvisible(): number;
+  isStrikethrough(): number;
+  isOverline(): number;
+}
+
+interface HeadlessLine {
+  length: number;
+  getCell(x: number, cell?: HeadlessCell): HeadlessCell | undefined;
+}
+
+function colorSgr(isRgb: boolean, isPalette: boolean, color: number, base: 30 | 40): string {
+  if (isRgb) return `;${base + 8};2;${(color >> 16) & 0xff};${(color >> 8) & 0xff};${color & 0xff}`;
+  if (!isPalette) return '';
+  if (color < 8) return `;${base + color}`;
+  if (color < 16) return `;${base + 60 + color - 8}`;
+  return `;${base + 8};5;${color}`;
+}
+
+/** Full SGR parameter list (starting from reset) for one cell's attributes. */
+function cellSgr(cell: HeadlessCell): string {
+  let s = '0';
+  if (cell.isBold()) s += ';1';
+  if (cell.isDim()) s += ';2';
+  if (cell.isItalic()) s += ';3';
+  if (cell.isUnderline()) s += ';4';
+  if (cell.isBlink()) s += ';5';
+  if (cell.isInverse()) s += ';7';
+  if (cell.isInvisible()) s += ';8';
+  if (cell.isStrikethrough()) s += ';9';
+  if (cell.isOverline()) s += ';53';
+  s += colorSgr(cell.isFgRGB(), cell.isFgPalette(), cell.getFgColor(), 30);
+  s += colorSgr(cell.isBgRGB(), cell.isBgPalette(), cell.getBgColor(), 40);
+  return s;
 }
 
 function normalizeDimension(value: number, min: number, max: number, fallback: number): number {

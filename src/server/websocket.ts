@@ -111,6 +111,29 @@ function buildRawResyncFrame(
   return { frame, payload, offsetEnd: tail.offsetEnd };
 }
 
+// Repaint of the visible screen from the server's headless mirror, sent right
+// after every resync tail (type 0x03: [type][sidLen][sid][bytes], no offsets —
+// it is a view of the present, not part of the byte history, so the browser
+// renders it without caching). A tail that begins mid-stream leaves TUIs that
+// only redraw changed cells (codex/Claude Code, and AgentCruise wrapping them)
+// stale or garbled, and the tab-focus "redraw" cannot fix that: a resize to the
+// same size sends no SIGWINCH, and wrappers ignore same-size resizes anyway.
+const SCREEN_REPAINT_FRAME_TYPE = 0x03;
+
+function buildScreenRepaintFrame(
+  session: NonNullable<ReturnType<SessionManager['getSession']>>,
+  sessionId: string,
+): Buffer | null {
+  const repaint = session.getScreenRepaint();
+  if (!repaint) return null;
+  const sid = Buffer.from(sessionId, 'utf8');
+  const header = Buffer.allocUnsafe(2 + sid.length);
+  header[0] = SCREEN_REPAINT_FRAME_TYPE;
+  header[1] = sid.length;
+  sid.copy(header, 2);
+  return Buffer.concat([header, Buffer.from(repaint, 'utf8')]);
+}
+
 export function setupWebSocket(app: FastifyInstance, manager: SessionManager, auth: AuthHandle): WebSocketHandle {
   const clients = new Set<WebSocket>();
   const dashboardClients = new Set<WebSocket>();
@@ -709,6 +732,8 @@ export function setupWebSocket(app: FastifyInstance, manager: SessionManager, au
           }
           if (isTerminal) {
             sendRaw(ws, resync.frame);
+            const repaint = buildScreenRepaintFrame(session, sessionId);
+            if (repaint) sendRaw(ws, repaint);
           } else {
             sendRaw(ws, JSON.stringify({
               type: 'event',
@@ -867,6 +892,8 @@ function handleMessage(
             session.getBufferStats().rawBytesEverWritten - fromOffset > RAW_RESYNC_TAIL_BYTES
           ) {
             sendRaw(socket, buildRawResyncFrame(session, sessionId).frame);
+            const repaint = buildScreenRepaintFrame(session, sessionId);
+            if (repaint) sendRaw(socket, repaint);
             break;
           }
           const events = Number.isFinite(fromOffset) && fromOffset > 0

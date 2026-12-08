@@ -3138,6 +3138,25 @@ body,
   opacity: 1;
 }
 
+/* Self-dismissing feedback for a Cmd+click that could not open its target. */
+.terminal-link-notice {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  z-index: 21;
+  transform: translateX(-50%);
+  max-width: calc(100% - 24px);
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--header-bg);
+  color: var(--fg);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.18);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
 .terminal-history-overlay {
   position: absolute;
   inset: 0;

@@ -126,9 +126,21 @@ export function useTerminalWebSocket(sessionId: string, isActive: boolean) {
   // No base64, no JSON — decode the header and hand the raw bytes straight to
   // the terminal as a latin1 binary string.
   const handleBinaryFrame = useCallback((buf: ArrayBuffer) => {
-    if (buf.byteLength < 10) return;
+    if (buf.byteLength < 3) return;
     const view = new DataView(buf);
     const frameType = view.getUint8(0);
+    if (frameType === 0x03) {
+      // Screen repaint from the server's mirror, sent after a resync tail:
+      // [type][sidLen][sid][bytes]. A view of the present, not byte history —
+      // render it, but keep it out of the offset-tracked raw cache.
+      const sidLen = view.getUint8(1);
+      if (buf.byteLength < 2 + sidLen) return;
+      const sid = SID_DECODER.decode(new Uint8Array(buf, 2, sidLen));
+      if (sid !== sessionId) return;
+      writeToTerminal(sessionId, bytesToBinaryString(new Uint8Array(buf, 2 + sidLen)));
+      return;
+    }
+    if (buf.byteLength < 10) return;
     if (frameType !== 0x01 && frameType !== 0x02) return;
     const sidLen = view.getUint8(1);
     const headerEnd = 2 + sidLen + (frameType === 0x02 ? 16 : 8);

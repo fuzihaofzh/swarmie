@@ -489,6 +489,11 @@ export abstract class BaseAdapter extends EventEmitter {
   /** Kill the underlying process */
   abstract kill(signal?: string): void;
 
+  /** Escape sequence repainting the visible screen from the headless mirror. */
+  getScreenRepaint(): string {
+    return this._screen.serializeViewport();
+  }
+
   /** Re-send current size to trigger SIGWINCH (forces ink apps to redraw) */
   redraw(): void {
     this.resize(this.cols, this.rows);

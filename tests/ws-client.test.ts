@@ -491,21 +491,24 @@ describe('WebSocket observability', () => {
 
     const ws = trackSocket(new WebSocket(`${wsUrl}?terminal=1`, [WS_PROTOCOL]));
     let jsonReplays = 0;
-    const framePromise = new Promise<Buffer>((resolve, reject) => {
+    const binaryFrames: Buffer[] = [];
+    const framePromise = new Promise<Buffer[]>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('Resync timeout')), 3000);
       ws.on('message', (raw: WebSocket.RawData, isBinary: boolean) => {
         if (!isBinary) {
           if ((JSON.parse(raw.toString()) as { type?: string }).type === 'event:batch') jsonReplays += 1;
           return;
         }
+        binaryFrames.push(raw as Buffer);
+        if (binaryFrames.length < 2) return;
         clearTimeout(timer);
-        resolve(raw as Buffer);
+        resolve(binaryFrames);
       });
     });
 
     await waitForSocketOpen(ws);
     ws.send(JSON.stringify({ type: 'subscribe', sessionId, fromOffset: firstOffset }));
-    const frame = await framePromise;
+    const [frame, repaint] = await framePromise;
 
     // [0x02][sidLen][sid][rawStartOffset f64][offsetEnd f64][reset + raw tail]
     expect(frame[0]).toBe(0x02);
@@ -517,6 +520,11 @@ describe('WebSocket observability', () => {
     const text = frame.subarray(2 + sidLen + 16).toString('utf8');
     expect(text).not.toContain('chunk-one:');
     expect(text).toContain('chunk-three:');
+    // The tail is followed by a repaint of the server's screen mirror:
+    // [0x03][sidLen][sid][escape sequence], no offsets.
+    expect(repaint[0]).toBe(0x03);
+    expect(repaint.subarray(2, 2 + repaint[1]).toString('utf8')).toBe(sessionId);
+    expect(repaint.subarray(2 + repaint[1]).toString('utf8')).toMatch(/^\x1b\[0m\x1b\[1;1H/);
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(jsonReplays).toBe(0);
     ws.close();
