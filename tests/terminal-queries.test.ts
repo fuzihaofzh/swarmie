@@ -6,7 +6,24 @@ import {
   preserveReplayedScrollback,
   stripDeviceQueries,
   stripAlternateScreen,
+  installAlternateScreenSnapshot,
 } from '../src/web/terminalQueries.js';
+
+// Filter output is a raw latin1 byte string (UTF-8 still encoded), exactly as
+// the browser pipeline hands it to its UTF-8 decoder, so write it as bytes.
+function writeTerm(term: Terminal, data: string): Promise<void> {
+  const bytes = Uint8Array.from(data, (ch) => ch.charCodeAt(0));
+  return new Promise((resolve) => term.write(bytes, resolve));
+}
+
+function utf8(text: string): string {
+  return String.fromCharCode(...new TextEncoder().encode(text));
+}
+
+function screenText(term: Terminal): string[] {
+  const b = term.buffer.active;
+  return Array.from({ length: term.rows }, (_, y) => b.getLine(b.baseY + y)!.translateToString(true).trimEnd());
+}
 
 describe('terminal escape preprocessing', () => {
   it('retains fetched history across split ED(3), while live clears still work', async () => {
@@ -108,13 +125,73 @@ describe('terminal escape preprocessing', () => {
     expect(stripAlternateScreen('plain text, no escapes')).toBe('plain text, no escapes');
   });
 
-  it('strips alternate-screen toggles across every possible stream split', () => {
+  it('emulates alternate-screen toggles across every possible stream split', async () => {
     const sequence = 'before\x1b[?1049hinside\x1b[?1049lafter';
     for (let split = 1; split < sequence.length; split++) {
+      const term = new Terminal({ cols: 20, rows: 4, scrollback: 100, allowProposedApi: true });
       const filter = new AlternateScreenStreamFilter();
-      const actual = filter.write(sequence.slice(0, split)) + filter.write(sequence.slice(split));
-      expect(actual, `split at byte ${split}`).toBe('beforeinsideafter');
+      const hook = installAlternateScreenSnapshot(term, filter);
+      await writeTerm(term, filter.write(sequence.slice(0, split)));
+      await writeTerm(term, filter.write(sequence.slice(split)));
+      expect(screenText(term), `split at byte ${split}`).toEqual(['beforeafter', '', '', '']);
+      expect(term.buffer.active.type).toBe('normal');
+      hook.dispose();
     }
+  });
+
+  it('restores the screen under a transient overlay such as a config panel', async () => {
+    const term = new Terminal({ cols: 30, rows: 6, scrollback: 100, allowProposedApi: true });
+    const filter = new AlternateScreenStreamFilter();
+    const hook = installAlternateScreenSnapshot(term, filter);
+    await writeTerm(term, filter.write('\x1b[1;32mgreen\x1b[0m line\r\nwaiting...\r\n$ '));
+    const before = screenText(term);
+    await writeTerm(term, filter.write('\x1b[?1049h\x1b[HPANEL loops 1\r\nPANEL delay 2'));
+    expect(screenText(term)[0]).toBe('PANEL loops 1');
+    await writeTerm(term, filter.write('\x1b[?1049l'));
+    expect(screenText(term)).toEqual(before);
+    expect(term.buffer.active.cursorY).toBe(2);
+    expect(term.buffer.active.cursorX).toBe(2);
+    const cell = term.buffer.active.getLine(term.buffer.active.baseY)!.getCell(0)!;
+    expect(cell.isBold()).toBeTruthy();
+    expect(cell.getFgColor()).toBe(2);
+    await writeTerm(term, filter.write('next'));
+    expect(screenText(term)[2]).toBe('$ next');
+    hook.dispose();
+  });
+
+  it('restores wide CJK text under an overlay byte-for-byte', async () => {
+    const term = new Terminal({ cols: 30, rows: 4, scrollback: 100, allowProposedApi: true });
+    const filter = new AlternateScreenStreamFilter();
+    const hook = installAlternateScreenSnapshot(term, filter);
+    await writeTerm(term, filter.write(utf8('提示：运行中按 Ctrl+] 打开\r\n执行次数: 1 | 间隔: 1秒\r\n')));
+    const before = screenText(term);
+    await writeTerm(term, filter.write(utf8('\x1b[?1049h面板 第 1 轮')));
+    await writeTerm(term, filter.write('\x1b[?1049l'));
+    expect(screenText(term)).toEqual(before);
+    expect(screenText(term)[0]).toBe('提示：运行中按 Ctrl+] 打开');
+    hook.dispose();
+  });
+
+  it('keeps full-screen output that scrolled off in scrollback', async () => {
+    const term = new Terminal({ cols: 30, rows: 5, scrollback: 1000, allowProposedApi: true });
+    const filter = new AlternateScreenStreamFilter();
+    const hook = installAlternateScreenSnapshot(term, filter);
+    await writeTerm(term, filter.write('shell prompt\r\n$ tmux'));
+    await writeTerm(term, filter.write('\x1b[?1049h'));
+    for (let i = 0; i < 40; i++) await writeTerm(term, filter.write(`tmux line ${i}\r\n`));
+    expect(term.buffer.active.type).toBe('normal');
+    const all = Array.from({ length: term.buffer.active.length }, (_, y) =>
+      term.buffer.active.getLine(y)!.translateToString(true));
+    expect(all).toContain('tmux line 0');
+    await writeTerm(term, filter.write('\x1b[?1049l'));
+    expect(screenText(term).slice(0, 2)).toEqual(['shell prompt', '$ tmux']);
+    hook.dispose();
+  });
+
+  it('lets a momentary switch within one chunk use the real alternate buffer', () => {
+    const filter = new AlternateScreenStreamFilter();
+    const seq = 'a\x1b[?1049hframe\x1b[?1049lb';
+    expect(filter.write(seq)).toBe(seq);
   });
 
   it('releases a partial toggle unchanged when filtering is disabled', () => {

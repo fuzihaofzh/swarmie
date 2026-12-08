@@ -144,16 +144,149 @@ export function stripAlternateScreen(binary: string): string {
 }
 
 /**
- * Stateful alternate-screen filter for a streamed terminal byte sequence.
+ * Private DECSET mode the stream filter emits in place of an emulated
+ * alternate-screen entry. Its CSI handler (installAlternateScreenSnapshot)
+ * fires at exactly that parse position and records the normal screen as it
+ * was, so the matching exit can paint it back. Not a mode any real terminal
+ * or xterm.js defines, so without the handler it is a harmless no-op.
+ */
+export const ALT_SCREEN_SNAPSHOT_MODE = 31049;
+const ALT_SCREEN_SNAPSHOT_ENTER = `\x1b[?${ALT_SCREEN_SNAPSHOT_MODE}h`;
+
+interface SnapshotCell {
+  getChars(): string;
+  getWidth(): number;
+  isBold(): number;
+  isItalic(): number;
+  isDim(): number;
+  isUnderline(): number;
+  isBlink(): number;
+  isInverse(): number;
+  isInvisible(): number;
+  isStrikethrough(): number;
+  isFgRGB(): boolean;
+  isFgPalette(): boolean;
+  isBgRGB(): boolean;
+  isBgPalette(): boolean;
+  getFgColor(): number;
+  getBgColor(): number;
+}
+
+interface SnapshotBuffer {
+  readonly type: string;
+  readonly baseY: number;
+  readonly cursorX: number;
+  readonly cursorY: number;
+  getLine(y: number): { getCell(x: number): SnapshotCell | undefined } | undefined;
+}
+
+export interface SnapshotTerminal {
+  readonly cols: number;
+  readonly rows: number;
+  readonly buffer: { readonly active: SnapshotBuffer };
+  readonly parser: IParser;
+}
+
+function colorSgr(rgb: boolean, palette: boolean, color: number, base: number): string {
+  if (rgb) return `${base + 8};2;${(color >> 16) & 255};${(color >> 8) & 255};${color & 255}`;
+  if (!palette) return `${base + 9}`;
+  if (color < 8) return `${base + color}`;
+  if (color < 16) return `${base + 60 + color - 8}`;
+  return `${base + 8};5;${color}`;
+}
+
+function cellSgr(cell: SnapshotCell): string {
+  const parts = ['0'];
+  if (cell.isBold()) parts.push('1');
+  if (cell.isDim()) parts.push('2');
+  if (cell.isItalic()) parts.push('3');
+  if (cell.isUnderline()) parts.push('4');
+  if (cell.isBlink()) parts.push('5');
+  if (cell.isInverse()) parts.push('7');
+  if (cell.isInvisible()) parts.push('8');
+  if (cell.isStrikethrough()) parts.push('9');
+  if (cell.isFgRGB() || cell.isFgPalette()) parts.push(colorSgr(cell.isFgRGB(), cell.isFgPalette(), cell.getFgColor(), 30));
+  if (cell.isBgRGB() || cell.isBgPalette()) parts.push(colorSgr(cell.isBgRGB(), cell.isBgPalette(), cell.getBgColor(), 40));
+  return parts.join(';');
+}
+
+/**
+ * Serialize the visible screen into bytes that repaint it exactly (text,
+ * colors, attributes, cursor). Rows are addressed absolutely, so painting
+ * never scrolls and never pushes anything into scrollback.
+ */
+export function serializeVisibleScreen(term: SnapshotTerminal): string {
+  const buffer = term.buffer.active;
+  let out = '\x1b[0m\x1b[H\x1b[2J';
+  for (let y = 0; y < term.rows; y++) {
+    const line = buffer.getLine(buffer.baseY + y);
+    if (!line) continue;
+    const cells: Array<{ chars: string; sgr: string }> = [];
+    let last = -1;
+    for (let x = 0; x < term.cols; x++) {
+      const cell = line.getCell(x);
+      if (!cell) break;
+      if (cell.getWidth() === 0) continue; // trailing half of a wide glyph
+      const sgr = cellSgr(cell);
+      const chars = cell.getChars() || ' ';
+      cells.push({ chars, sgr });
+      if (chars !== ' ' || sgr !== '0') last = cells.length - 1;
+    }
+    if (last < 0) continue;
+    out += `\x1b[${y + 1};1H`;
+    let current = '0';
+    for (let i = 0; i <= last; i++) {
+      const { chars, sgr } = cells[i];
+      if (sgr !== current) {
+        out += `\x1b[${sgr}m`;
+        current = sgr;
+      }
+      out += chars;
+    }
+    if (current !== '0') out += '\x1b[0m';
+  }
+  const cursorY = Math.min(Math.max(buffer.cursorY, 0), term.rows - 1);
+  const cursorX = Math.min(Math.max(buffer.cursorX, 0), term.cols - 1);
+  return `${out}\x1b[${cursorY + 1};${cursorX + 1}H`;
+}
+
+function toUtf8Binary(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    out += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return out;
+}
+
+/**
+ * Stateful alternate-screen handling for a streamed terminal byte sequence.
+ *
+ * Enabled (the "keep full-screen output in scrollback" setting), a full-screen
+ * app draws into the NORMAL buffer so its scrolled-off lines reach scrollback.
+ * Merely deleting the switches, though, loses what the switch-back is for:
+ * restoring the screen underneath. A transient overlay (AgentCruise's config
+ * panel, a TUI that borrows the alternate screen while reflowing on resize)
+ * then stays painted over the main screen forever. So the switches are
+ * emulated instead, like iTerm's "save lines to scrollback in alternate
+ * screen mode":
+ *   - entry → snapshot the visible screen (via the parser hook, at the exact
+ *     parse position), then clear it like 1049 would;
+ *   - exit  → repaint the snapshot and its cursor.
+ * An entry and exit arriving in the same chunk is a momentary switch with no
+ * history worth keeping; those pass through so xterm's real alternate buffer
+ * restores the screen itself.
  *
  * PTY and WebSocket chunk boundaries are arbitrary: `ESC[?1049h` can arrive as
- * `ESC[?10` followed by `49h`. Applying stripAlternateScreen() independently to
- * those chunks lets xterm join the two halves itself and enter the alternate
- * buffer, whose scrolled-off rows have no history. Keep only a suffix that can
- * still become one of the toggles, then decide it when the next chunk arrives.
+ * `ESC[?10` followed by `49h`. Keep only a suffix that can still become one of
+ * the toggles, then decide it when the next chunk arrives.
  */
 export class AlternateScreenStreamFilter {
   private carry = '';
+  /** Bytes that repaint the screen saved at the last emulated entry. */
+  private restore: string | null = null;
+  /** True between an emulated entry and its exit. */
+  private emulating = false;
 
   write(binary: string, enabled = true): string {
     if (!enabled) {
@@ -180,12 +313,72 @@ export class AlternateScreenStreamFilter {
       this.carry = combined.slice(-carryLength);
     }
     const ready = carryLength > 0 ? combined.slice(0, -carryLength) : combined;
-    return stripAlternateScreen(ready);
+    return this.emulate(ready);
+  }
+
+  /** Called by the parser hook when an emulated entry is parsed. */
+  captureSnapshot(term: SnapshotTerminal): void {
+    if (term.buffer.active.type !== 'normal') return;
+    // The filter runs on raw latin1 byte strings (before UTF-8 decoding), so
+    // the repaint must be re-encoded to UTF-8 bytes to survive that decoder.
+    this.restore = toUtf8Binary(serializeVisibleScreen(term));
   }
 
   reset(): void {
     this.carry = '';
+    this.restore = null;
+    this.emulating = false;
   }
+
+  private emulate(data: string): string {
+    if (data.indexOf('\x1b') === -1) return data;
+    const toggles = [...data.matchAll(ALT_SCREEN_TOGGLE)];
+    if (toggles.length === 0) return data;
+    let out = '';
+    let pos = 0;
+    for (let i = 0; i < toggles.length; i++) {
+      const match = toggles[i];
+      const at = match.index ?? 0;
+      out += data.slice(pos, at);
+      pos = at + match[0].length;
+      const entering = match[0].endsWith('h');
+      if (entering) {
+        if (this.emulating) continue; // already in an emulated screen
+        const exit = toggles.slice(i + 1).find((m) => m[0].endsWith('l'));
+        if (exit) {
+          // Momentary switch: let xterm's real alternate buffer handle it.
+          const exitEnd = (exit.index ?? 0) + exit[0].length;
+          out += data.slice(at, exitEnd);
+          pos = exitEnd;
+          i = toggles.indexOf(exit);
+          continue;
+        }
+        this.emulating = true;
+        this.restore = null;
+        out += `${ALT_SCREEN_SNAPSHOT_ENTER}\x1b[H\x1b[2J`;
+      } else {
+        if (this.emulating && this.restore !== null) out += this.restore;
+        this.emulating = false;
+        this.restore = null;
+      }
+    }
+    return out + data.slice(pos);
+  }
+}
+
+/**
+ * Hook the parser so an emulated alternate-screen entry snapshots the screen
+ * at its exact position in the stream (see AlternateScreenStreamFilter).
+ */
+export function installAlternateScreenSnapshot(
+  term: SnapshotTerminal,
+  filter: AlternateScreenStreamFilter,
+): IDisposable {
+  return term.parser.registerCsiHandler({ prefix: '?', final: 'h' }, (params) => {
+    if (params.length !== 1 || params[0] !== ALT_SCREEN_SNAPSHOT_MODE) return false;
+    filter.captureSnapshot(term);
+    return true;
+  });
 }
 
 function visibleByteLength(binary: string): number {

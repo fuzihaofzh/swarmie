@@ -37,6 +37,7 @@ import {
 import { TerminalUtf8Decoder } from '../base64';
 import {
   AlternateScreenStreamFilter,
+  installAlternateScreenSnapshot,
   protectStatusLineRedraws,
   preserveReplayedScrollback,
   stripDeviceQueries,
@@ -1752,6 +1753,7 @@ export function TerminalView({
     let writeInFlight = false;
     let disposed = false;
     const alternateScreenFilter = new AlternateScreenStreamFilter();
+    const alternateScreenSnapshot = installAlternateScreenSnapshot(term, alternateScreenFilter);
     const utf8Decoder = new TerminalUtf8Decoder();
     const synchronizedFrames = new TerminalFrameBuffer();
     let synchronizedTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -2154,6 +2156,7 @@ export function TerminalView({
     return () => {
       disposed = true;
       clearTimeout(redrawTimer);
+      alternateScreenSnapshot.dispose();
       cleanupFlush();
       unsubscribeSnapshot();
       if (scheduleFlushRef.current === scheduleFlush) scheduleFlushRef.current = null;
