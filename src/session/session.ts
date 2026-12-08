@@ -388,6 +388,11 @@ export class Session extends EventEmitter {
     return this.adapter.getScreenRepaint();
   }
 
+  /** The server mirror's visible screen plus the raw offset it reflects. */
+  getScreenDebug(): ReturnType<BaseAdapter['getScreenDebug']> & { offset: number } {
+    return { ...this.adapter.getScreenDebug(), offset: this._rawBytesEverWritten };
+  }
+
   kill(signal?: string): void {
     this.adapter.kill(signal);
   }

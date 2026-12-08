@@ -91,6 +91,26 @@ describe('HeadlessScreen', () => {
       const after = viewer.getRecentText(100).split('\n');
       expect(after.slice(0, after.length - 8)).toEqual(before.slice(0, before.length - 8));
     });
+
+    it('restores a wrapper scroll region so the pinned status row stays put after a resync', () => {
+      // AgentCruise: the inner agent owns rows 1..7, the status bar is pinned on row 8.
+      const source = new HeadlessScreen(40, 8);
+      source.write('\x1b[1;7r');
+      for (let i = 1; i <= 7; i++) source.write(`\x1b[${i};1Hline ${i}`);
+      source.write('\x1b[8;1HSTATUS');
+
+      // Resync: DECSTR resets the viewer's scroll region, then the repaint follows.
+      const viewer = new HeadlessScreen(40, 8);
+      viewer.write('\x1b[!p\x1b[0m');
+      viewer.write(source.serializeViewport());
+
+      // The inner TUI pushes a line into history: newline at its own last row.
+      const commit = '\x1b[7;1H\nline 8';
+      source.write(commit);
+      viewer.write(commit);
+      expect(viewer.getViewportText()).toBe(source.getViewportText());
+      expect(viewer.getViewportText().split('\n')[7]).toContain('STATUS');
+    });
   });
 });
 

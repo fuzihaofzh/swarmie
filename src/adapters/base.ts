@@ -494,6 +494,11 @@ export abstract class BaseAdapter extends EventEmitter {
     return this._screen.serializeViewport();
   }
 
+  /** The server mirror's visible screen, for the debug screen endpoint. */
+  getScreenDebug(): ReturnType<HeadlessScreen['debugState']> {
+    return this._screen.debugState();
+  }
+
   /** Re-send current size to trigger SIGWINCH (forces ink apps to redraw) */
   redraw(): void {
     this.resize(this.cols, this.rows);

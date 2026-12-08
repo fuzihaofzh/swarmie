@@ -204,6 +204,7 @@ if (typeof window !== 'undefined') {
   (window as unknown as { __swarmieTerm?: (includeText?: boolean) => unknown }).__swarmieTerm = (includeText = false) =>
     [...mountedTerms.entries()].map(([id, t]) => ({
       session: id,
+      offset: getSessionMeta(id).highestOffset,
       bufferLines: t.buffer.active.length,
       viewportY: t.buffer.active.viewportY,
       baseY: t.buffer.active.baseY,
@@ -223,6 +224,17 @@ if (typeof window !== 'undefined') {
  * viewport; shrink it to fit rather than clip it. Using this device claims
  * the grid back, so the scale returns to 1 as soon as the user interacts.
  */
+/** The terminal's scroll region (0-based, inclusive), or null for the full screen. */
+function readScrollRegion(term: Terminal): { top: number; bottom: number } | null {
+  const buffer = (term as unknown as { _core?: { buffer?: { scrollTop?: number; scrollBottom?: number } } })._core?.buffer;
+  const top = buffer?.scrollTop;
+  const bottom = buffer?.scrollBottom;
+  if (typeof top !== 'number' || typeof bottom !== 'number') return null;
+  if (top === 0 && bottom === term.rows - 1) return null;
+  if (top < 0 || top >= bottom || bottom >= term.rows) return null;
+  return { top, bottom };
+}
+
 function fitSharedGrid(term: Terminal, available: { cols: number; rows: number }): void {
   const el = term.element;
   if (!el) return;
@@ -2024,6 +2036,12 @@ export function TerminalView({
       // load live chunks are parked, so this reading is stable.
       const scrollAnchor = captureTerminalScrollAnchor(term.buffer.active);
       const baseYBefore = term.buffer.active.baseY;
+      // term.reset() below clears the scroll region, and the rebuilt cache
+      // starts mid-stream, past the DECSTBM that set it (AgentCruise pins its
+      // status bar on the last row this way). Without restoring it, the next
+      // newline at the agent's bottom row scrolls the status row too and every
+      // later redraw lands a row off.
+      const scrollRegionBefore = readScrollRegion(term);
 
       // Render the cache as of now; bytes still streaming in are parked and
       // replayed against this offset once the rebuild lands.
@@ -2043,6 +2061,13 @@ export function TerminalView({
         // guard until that frame AND its native scroll event have settled.
         // Otherwise a wheel can overwrite scrollTop while xterm still ignores
         // its next event, permanently desynchronizing the two positions.
+        if (scrollRegionBefore && scrollRegionBefore.bottom < term.rows) {
+          // The rebuild has fully parsed, so the cursor read here is current.
+          // DECSTBM homes the cursor; put it back with an absolute CUP rather
+          // than DECSC/DECRC, which would clobber the app's saved cursor.
+          term.write(`\x1b[${scrollRegionBefore.top + 1};${scrollRegionBefore.bottom + 1}r`
+            + `\x1b[${buf.cursorY + 1};${buf.cursorX + 1}H`);
+        }
         requestAnimationFrame(() => requestAnimationFrame(() => {
           if (disposed) return;
           // Replay live tail at the bottom; with scrollOnOutput off this leaves

@@ -59,6 +59,15 @@ export class HeadlessScreen {
   private term: HeadlessTerminal;
   private _cols: number;
   private _rows: number;
+  // Recent resizes and xterm-crash resets, for the debug screen endpoint: a
+  // mirror that silently reset (xterm throws on some alt-screen + resize
+  // sequences) or a resize the app never answered explains most desyncs.
+  private _history: string[] = [];
+
+  private note(entry: string): void {
+    this._history.push(`${new Date().toISOString().slice(11, 23)} ${entry}`);
+    if (this._history.length > 30) this._history.shift();
+  }
 
   constructor(cols: number, rows: number) {
     this._cols = normalizeDimension(cols, MIN_COLS, MAX_COLS, DEFAULT_COLS);
@@ -76,6 +85,7 @@ export class HeadlessScreen {
   }
 
   private resetTerminal(): void {
+    this.note('reset after xterm error');
     try {
       this.term?.dispose();
     } catch {
@@ -119,6 +129,7 @@ export class HeadlessScreen {
     const c = normalizeDimension(cols, MIN_COLS, MAX_COLS, this._cols);
     const r = normalizeDimension(rows, MIN_ROWS, MAX_ROWS, this._rows);
     if (c === this._cols && r === this._rows) return;
+    this.note(`resize ${this._cols}x${this._rows} -> ${c}x${r}`);
     this._cols = c;
     this._rows = r;
     try {
@@ -189,6 +200,14 @@ export class HeadlessScreen {
    * Never scrolls (absolute positioning, trailing blanks erased with EL), so
    * the viewer's scrollback is untouched. Buffer-agnostic: paints the active
    * buffer's rows without alt-screen toggles.
+   *
+   * Also restores the scroll region (DECSTBM): the resync prefix's DECSTR
+   * resets it to full screen, and the tail rarely still holds the app's own
+   * DECSTBM. A wrapper that pins a status line on the bottom row (AgentCruise
+   * sets 1..rows-1) then loses it in the viewer: the inner TUI's "newline at
+   * my last row" scrolls the status row too, the viewer drifts one row from
+   * the app's screen model, and every later absolute redraw lands off by one
+   * (duplicated footers / lines).
    */
   serializeViewport(): string {
     try {
@@ -233,11 +252,45 @@ export class HeadlessScreen {
         }
         out += '\x1b[0m\x1b[K';
       }
+      // DECSTBM homes the cursor, so it goes before the final CUP.
+      const region = this.scrollRegion();
+      out += region ? `\x1b[${region.top + 1};${region.bottom + 1}r` : '\x1b[r';
       out += `\x1b[${buf.cursorY + 1};${buf.cursorX + 1}H`;
       return out;
     } catch {
       return '';
     }
+  }
+
+  /** Visible rows, scroll region and cursor, for the debug screen endpoint. */
+  debugState(): { cols: number; rows: number; scroll: [number, number]; cursor: [number, number]; alt: boolean; history: string[]; lines: string[] } {
+    const buf = this.term.buffer.active as unknown as {
+      baseY: number; cursorX: number; cursorY: number; type?: string;
+      getLine(y: number): { translateToString(trimRight?: boolean): string } | undefined;
+    };
+    const lines: string[] = [];
+    for (let row = 0; row < this._rows; row++) lines.push(buf.getLine(buf.baseY + row)?.translateToString(true) ?? '');
+    const region = this.scrollRegion();
+    return {
+      cols: this._cols,
+      rows: this._rows,
+      scroll: region ? [region.top, region.bottom] : [0, this._rows - 1],
+      cursor: [buf.cursorX, buf.cursorY],
+      alt: buf.type === 'alternate',
+      history: [...this._history],
+      lines,
+    };
+  }
+
+  /** Non-default scroll region (0-based, inclusive), or null for full screen. */
+  private scrollRegion(): { top: number; bottom: number } | null {
+    const core = this.term._core as unknown as { buffer?: { scrollTop?: number; scrollBottom?: number } };
+    const top = core.buffer?.scrollTop;
+    const bottom = core.buffer?.scrollBottom;
+    if (typeof top !== 'number' || typeof bottom !== 'number') return null;
+    if (top === 0 && bottom === this._rows - 1) return null;
+    if (top < 0 || bottom >= this._rows || top >= bottom) return null;
+    return { top, bottom };
   }
 
   get cols(): number { return this._cols; }

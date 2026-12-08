@@ -159,6 +159,15 @@ export function setupWebSocket(app: FastifyInstance, manager: SessionManager, au
   // hits the PTY and ink redraws half-finish, leaving the screen garbled.
   const resizeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const RESIZE_DEBOUNCE_MS = 250;
+  // When a browser viewer goes away (page reload, tab switch, socket drop) the
+  // grid would fall back to the remaining viewers / CLI size at once, and the
+  // same browser usually comes right back with its old size. That round trip
+  // resized the PTY twice within ~1-2s: every resize redraws the TUI, and a
+  // terminal resets its scroll region on each one, so a wrapper pinning a
+  // status line (AgentCruise) could lose it and the agent's screen drifted by
+  // a row. Wait this long before acting on a departure; a returning viewer's
+  // own resize cancels it.
+  const VIEWER_LEFT_GRACE_MS = 3000;
   // Last time we received any frame (message or pong) from this socket.
   // Mobile browsers commonly suspend JS in the background and leave the WS
   // half-open; without this server-side liveness probe a backgrounded mobile
@@ -187,7 +196,7 @@ export function setupWebSocket(app: FastifyInstance, manager: SessionManager, au
     return owner;
   }
 
-  function applyMinSizeForSession(sessionId: string): void {
+  function applyMinSizeForSession(sessionId: string, delayMs = RESIZE_DEBOUNCE_MS): void {
     let minCols = Infinity;
     let minRows = Infinity;
     const owner = sizeOwner(sessionId);
@@ -213,7 +222,7 @@ export function setupWebSocket(app: FastifyInstance, manager: SessionManager, au
         if (subs.has(sessionId)) send(socket, { type: 'terminal:size', sessionId, cols: minCols, rows: minRows });
       }
       manager.getSession(sessionId)?.resize(minCols, minRows);
-    }, RESIZE_DEBOUNCE_MS));
+    }, delayMs));
   }
 
   function recordClientSize(key: WebSocket | typeof CLI_SIZE_KEY, sessionId: string, cols: number, rows: number): void {
@@ -244,7 +253,7 @@ export function setupWebSocket(app: FastifyInstance, manager: SessionManager, au
     const sizes = clientSizes.get(socket);
     if (!sizes?.delete(sessionId)) return;
     if (sizes.size === 0) clientSizes.delete(socket);
-    applyMinSizeForSession(sessionId);
+    applyMinSizeForSession(sessionId, isCliSizeKey(socket) ? RESIZE_DEBOUNCE_MS : VIEWER_LEFT_GRACE_MS);
   }
 
   function dropClientSizes(key: WebSocket | typeof CLI_SIZE_KEY): void {
@@ -254,8 +263,9 @@ export function setupWebSocket(app: FastifyInstance, manager: SessionManager, au
     clientSizes.delete(key);
     // Recompute MIN with this client removed. If it was the only contributor,
     // we leave the PTY at its last size (no clients = no resize).
+    const delayMs = isCliSizeKey(key) ? RESIZE_DEBOUNCE_MS : VIEWER_LEFT_GRACE_MS;
     for (const sessionId of affected) {
-      applyMinSizeForSession(sessionId);
+      applyMinSizeForSession(sessionId, delayMs);
     }
   }
 
@@ -896,7 +906,8 @@ function handleMessage(
             if (repaint) sendRaw(socket, repaint);
             break;
           }
-          const events = Number.isFinite(fromOffset) && fromOffset > 0
+          const resuming = Number.isFinite(fromOffset) && fromOffset > 0;
+          const events = resuming
             ? [
                 ...session.getRawEventsSince(fromOffset),
                 ...(isTerminalSocket ? [] : session.getRecentStructuredEvents()),
@@ -904,7 +915,16 @@ function handleMessage(
             : (isTerminalSocket
                 ? session.getRecentEvents().filter((event) => event.type === 'raw:output')
                 : session.getRecentEvents());
-          sendEventBatches(socket, sessionId, events);
+          // A fresh viewer replays only the latest INITIAL_RAW_REPLAY_BYTES.
+          // When that tail starts mid-stream it lacks the terminal state set
+          // before it (a wrapper's scroll region, the screen an incremental
+          // TUI drew earlier), so the replay alone leaves a stale screen that
+          // later diff redraws land on off by a row. Finish it with the
+          // mirror's repaint, captured now so it matches the replay's end.
+          const trailer = isTerminalSocket && !resuming && replayStartsMidStream(events)
+            ? buildScreenRepaintFrame(session, sessionId)
+            : null;
+          sendEventBatches(socket, sessionId, events, trailer);
         }
       }
       break;
@@ -1200,7 +1220,20 @@ function estimateReplayEventBytes(event: NormalizedEvent): number {
   return Math.ceil((data.data.length * 3) / 4);
 }
 
-function sendEventBatches(ws: WebSocket, sessionId: string, events: NormalizedEvent[]): void {
+/** Whether replayed raw events begin after byte 0 of the session's stream. */
+function replayStartsMidStream(events: NormalizedEvent[]): boolean {
+  const first = events.find((event) => event.type === 'raw:output');
+  const data = first?.data as { data?: string; offsetEnd?: number } | undefined;
+  if (!data || typeof data.offsetEnd !== 'number' || typeof data.data !== 'string') return false;
+  return data.offsetEnd - Buffer.byteLength(data.data, 'base64') > 0;
+}
+
+/**
+ * Replay `events` in bounded batches. `trailer` (a binary frame) is sent right
+ * after the last batch and before any live output deferred meanwhile, so it
+ * lands exactly where the replay ends.
+ */
+function sendEventBatches(ws: WebSocket, sessionId: string, events: NormalizedEvent[], trailer?: Buffer | null): void {
   const batches: NormalizedEvent[][] = [];
   let batch: NormalizedEvent[] = [];
   let batchBytes = 0;
@@ -1217,7 +1250,7 @@ function sendEventBatches(ws: WebSocket, sessionId: string, events: NormalizedEv
   }
   if (batch.length > 0 || batches.length === 0) batches.push(batch);
 
-  if (batches.length > 1) {
+  if (batches.length > 1 || trailer) {
     replayDeferredPayloads.set(ws, []);
   }
 
@@ -1231,6 +1264,7 @@ function sendEventBatches(ws: WebSocket, sessionId: string, events: NormalizedEv
     if (!next) {
       const deferred = replayDeferredPayloads.get(ws) ?? [];
       replayDeferredPayloads.delete(ws);
+      if (trailer) sendRaw(ws, trailer);
       for (const payload of deferred) sendRaw(ws, payload);
       return;
     }

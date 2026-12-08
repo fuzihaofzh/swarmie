@@ -652,6 +652,15 @@ export function setupRoutes(app: FastifyInstance, manager: SessionManager): void
     });
   });
 
+  // The server's headless mirror of a session's screen. The browser's own
+  // xterm should converge to exactly these rows; comparing the two (see
+  // `__swarmieTerm(true)`) is how display desyncs are diagnosed.
+  app.get<{ Params: { id: string } }>('/api/debug/screen/:id', async (request, reply) => {
+    const session = manager.getSession(request.params.id);
+    if (!session) return reply.code(404).send({ error: 'Session not found' });
+    return session.getScreenDebug();
+  });
+
   // Debug endpoint - shows server environment for troubleshooting
   app.get('/api/debug', async () => {
     const { execSync } = await import('node:child_process');

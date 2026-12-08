@@ -162,8 +162,10 @@ describe('WebSocket observability', () => {
       send(phone, { type: 'resize', cols: 35, rows: 18 });
       await vi.waitFor(() => expect(resize).toHaveBeenLastCalledWith(35, 18));
 
+      // A departing viewer's size is released after a grace period (it may be
+      // a reload or a quick tab switch coming straight back).
       send(phone, { type: 'unsubscribe' });
-      await vi.waitFor(() => expect(resize).toHaveBeenLastCalledWith(140, 45));
+      await vi.waitFor(() => expect(resize).toHaveBeenLastCalledWith(140, 45), { timeout: 5000 });
       expect(phone.readyState).toBe(WebSocket.OPEN);
       await vi.waitFor(() => expect(desktopMessages).toContainEqual({ type: 'terminal:size', sessionId: id, cols: 140, rows: 45 }));
 
@@ -172,12 +174,101 @@ describe('WebSocket observability', () => {
       send(phone, { type: 'resize', cols: 35, rows: 18 });
       await vi.waitFor(() => expect(resize).toHaveBeenLastCalledWith(35, 18));
       phone.close();
-      await vi.waitFor(() => expect(resize).toHaveBeenLastCalledWith(140, 45));
+      await vi.waitFor(() => expect(resize).toHaveBeenLastCalledWith(140, 45), { timeout: 5000 });
     } finally {
       desktop.close();
       phone.close();
     }
+  }, 15000);
+
+  it('finishes a mid-stream initial replay with a mirror repaint that restores the scroll region', async () => {
+    const make = (sessionId: string) => {
+      const adapter = new RemoteAdapter({ sessionId, toolArgs: [], cwd: '/tmp' }, {
+        name: 'codex', displayName: 'Codex', icon: 'C', command: 'codex', supportsStructured: true,
+      });
+      manager.addSession(sessionId, sessionId, adapter, { cwd: '/tmp', hostname: 'test-host' });
+      const push = (text: string, index: number) => adapter.pushEvent({
+        type: 'raw:output', sessionId, timestamp: Date.now() + index,
+        data: { data: Buffer.from(text).toString('base64') },
+      });
+      return push;
+    };
+    // What a fresh viewer receives: JSON batches and binary frames, in order.
+    const subscribeFresh = async (sessionId: string) => {
+      const ws = trackSocket(new WebSocket(`${wsUrl}?terminal=1`, [WS_PROTOCOL]));
+      const received: Array<{ kind: 'batch' } | { kind: 'binary'; frame: Buffer }> = [];
+      ws.on('message', (raw: WebSocket.RawData, isBinary: boolean) => {
+        if (isBinary) received.push({ kind: 'binary', frame: raw as Buffer });
+        else if ((JSON.parse(raw.toString()) as { type?: string }).type === 'event:batch') received.push({ kind: 'batch' });
+      });
+      await waitForSocketOpen(ws);
+      ws.send(JSON.stringify({ type: 'subscribe', sessionId }));
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      ws.close();
+      return received;
+    };
+
+    // A wrapper pins a status line: scroll region 1..23 of 24 rows, set once at
+    // the start, then far more output than the initial replay carries.
+    const longId = `replay-long-${Date.now()}`;
+    const pushLong = make(longId);
+    pushLong('\x1b7\x1b[1;23r\x1b8', 0);
+    for (let i = 1; i <= 12; i++) pushLong(`${'x'.repeat(100 * 1024)}\r\n`, i);
+    const long = await subscribeFresh(longId);
+    const batches = long.filter((m) => m.kind === 'batch').length;
+    expect(batches).toBeGreaterThan(0);
+    const last = long[long.length - 1];
+    expect(last?.kind).toBe('binary');
+    const frame = (last as { frame: Buffer }).frame;
+    expect(frame[0]).toBe(0x03);
+    expect(frame.subarray(2 + frame[1]).toString('utf8')).toContain('\x1b[1;23r');
+
+    // A short session replays from byte 0, which already sets everything up.
+    const shortId = `replay-short-${Date.now()}`;
+    const pushShort = make(shortId);
+    pushShort('\x1b7\x1b[1;23r\x1b8hello', 0);
+    const short = await subscribeFresh(shortId);
+    expect(short.some((m) => m.kind === 'binary')).toBe(false);
   });
+
+  it('keeps the grid when a viewer leaves and comes straight back (page reload, quick tab switch)', async () => {
+    const id = 'size-reload';
+    const adapter = new RemoteAdapter({ sessionId: id, toolArgs: [] }, {
+      name: 'codex', displayName: 'Codex', icon: '', command: 'codex', supportsStructured: true,
+    });
+    const resize = vi.fn();
+    adapter.onResize = resize;
+    manager.addSession(id, id, adapter).start();
+    const desktop = trackSocket(new WebSocket(`${wsUrl}?terminal=1`, [WS_PROTOCOL]));
+    const big = trackSocket(new WebSocket(`${wsUrl}?terminal=1`, [WS_PROTOCOL]));
+    await Promise.all([waitForSocketOpen(desktop), waitForSocketOpen(big)]);
+    const send = (ws: WebSocket, message: Record<string, unknown>) => ws.send(JSON.stringify({ sessionId: id, ...message }));
+    try {
+      // An idle larger viewer stays attached (like the CLI's own terminal).
+      send(big, { type: 'subscribe' });
+      send(big, { type: 'resize', cols: 160, rows: 45 });
+      send(desktop, { type: 'subscribe' });
+      send(desktop, { type: 'resize', cols: 108, rows: 35 });
+      await vi.waitFor(() => expect(resize).toHaveBeenLastCalledWith(108, 35));
+      const calls = resize.mock.calls.length;
+
+      // Reload: the socket goes away and a new one returns with the same size.
+      desktop.close();
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      const again = trackSocket(new WebSocket(`${wsUrl}?terminal=1`, [WS_PROTOCOL]));
+      await waitForSocketOpen(again);
+      send(again, { type: 'subscribe' });
+      send(again, { type: 'resize', cols: 108, rows: 35 });
+      await new Promise((resolve) => setTimeout(resolve, 3500));
+      // No 160x45 -> 108x35 round trip: each resize makes the TUI redraw and
+      // resets the terminal's scroll region.
+      expect(resize.mock.calls.length).toBe(calls);
+      again.close();
+    } finally {
+      desktop.close();
+      big.close();
+    }
+  }, 15000);
 
   it('cancels a queued resize when the last viewer leaves and ignores invalid dimensions', async () => {
     const id = 'size-pending';
