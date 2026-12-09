@@ -388,6 +388,20 @@ export class Session extends EventEmitter {
     return this.adapter.getScreenRepaint();
   }
 
+  /**
+   * Type `text` into the terminal the way a terminal pastes: wrapped in
+   * bracketed-paste markers when the program asked for them, so CLIs treat it
+   * as a paste (Claude Code turns a pasted image path into an attachment).
+   */
+  paste(text: string): void {
+    this.write(this.adapter.bracketedPaste ? `\x1b[200~${text}\x1b[201~` : text);
+  }
+
+  /** argv of the program in the terminal's foreground, when the adapter can tell. */
+  foregroundCommand(): Promise<string[] | null> {
+    return this.adapter.foregroundCommand();
+  }
+
   /** The server mirror's visible screen plus the raw offset it reflects. */
   getScreenDebug(): ReturnType<BaseAdapter['getScreenDebug']> & { offset: number } {
     return { ...this.adapter.getScreenDebug(), offset: this._rawBytesEverWritten };

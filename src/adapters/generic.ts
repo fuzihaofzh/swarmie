@@ -1,5 +1,6 @@
 import * as pty from 'node-pty';
 import { execFile } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { BaseAdapter, buildSpawnEnv, matchesAgentIdleScreen, matchesBusyScreen } from './base.js';
 import type {
@@ -296,6 +297,27 @@ export class GenericAdapter extends BaseAdapter {
     if (this._shellReturnProbeTimer) {
       clearInterval(this._shellReturnProbeTimer);
       this._shellReturnProbeTimer = null;
+    }
+  }
+
+  override async foregroundCommand(): Promise<string[] | null> {
+    const shellPid = this.ptyProcess?.pid;
+    if (!shellPid || process.platform === 'win32') return null;
+    try {
+      const { stdout } = await execFileAsync('/bin/ps', ['-o', 'tpgid=', '-p', String(shellPid)], { timeout: 1_000 });
+      const leader = Number(stdout.trim());
+      if (!(leader > 0)) return null;
+      if (process.platform === 'linux') {
+        // Exact argv, NUL-separated (ps would lose the quoting).
+        const raw = await readFile(`/proc/${leader}/cmdline`, 'utf8');
+        const argv = raw.split('\0').filter((part, i, all) => part !== '' || i < all.length - 1);
+        return argv.length > 0 ? argv : null;
+      }
+      const { stdout: command } = await execFileAsync('/bin/ps', ['-o', 'command=', '-p', String(leader)], { timeout: 1_000 });
+      const argv = command.trim().split(/\s+/).filter(Boolean);
+      return argv.length > 0 ? argv : null;
+    } catch {
+      return null;
     }
   }
 

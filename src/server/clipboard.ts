@@ -6,7 +6,7 @@ import { getConfigDir } from '../cli/config.js';
 
 const MAX_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;
 
-const IMAGE_EXTENSIONS: Record<string, string> = {
+export const IMAGE_EXTENSIONS: Record<string, string> = {
   'image/png': 'png',
   'image/jpeg': 'jpg',
   'image/gif': 'gif',
@@ -29,7 +29,7 @@ function safePathPart(value: string): string {
   return normalized || 'clipboard';
 }
 
-function decodeImage(dataBase64: string, mimeType: string): Buffer | null {
+export function decodeImage(dataBase64: string, mimeType: string): Buffer | null {
   if (!IMAGE_EXTENSIONS[mimeType]) return null;
   const trimmed = dataBase64.trim();
   if (!trimmed || !/^[a-zA-Z0-9+/]+={0,2}$/.test(trimmed)) return null;

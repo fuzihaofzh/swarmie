@@ -494,7 +494,21 @@ export abstract class BaseAdapter extends EventEmitter {
     return this._screen.serializeViewport();
   }
 
+  /**
+   * argv of the program in the terminal's foreground (e.g. `ssh host` the user
+   * typed into the shell), or null when unknown. Adapters without a local
+   * process (remote sessions) cannot tell.
+   */
+  async foregroundCommand(): Promise<string[] | null> {
+    return null;
+  }
+
   /** The server mirror's visible screen, for the debug screen endpoint. */
+  /** Whether the program in the terminal asked for bracketed paste. */
+  get bracketedPaste(): boolean {
+    return this._screen.bracketedPaste;
+  }
+
   getScreenDebug(): ReturnType<HeadlessScreen['debugState']> {
     return this._screen.debugState();
   }

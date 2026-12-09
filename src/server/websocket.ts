@@ -6,7 +6,8 @@ import type { SessionSummary } from '../session/types.js';
 import { RemoteAdapter, getRemoteAdapter } from '../adapters/remote.js';
 import type { BaseAdapter } from '../adapters/base.js';
 import { logObservabilityEvent, resolveRequestId } from './observability.js';
-import { syncClipboardImageToRemote } from './clipboard.js';
+import { decodeImage, IMAGE_EXTENSIONS, syncClipboardImageToRemote } from './clipboard.js';
+import { parseSshCommand, uploadImageOverSsh } from './ssh-paste.js';
 import * as PROF from './profile.js';
 import type { AuthHandle } from './auth.js';
 import { isWSMessage, type WSMessage } from './ws-validation.js';
@@ -1137,6 +1138,28 @@ async function handleClipboardImage(
     return;
   }
 
+  // The user ssh'd from this session's shell to another machine: the agent
+  // there cannot read a file saved here, so put the image on that machine.
+  const sshTarget = session.isLocal ? parseSshCommand(await session.foregroundCommand() ?? []) : null;
+  if (sshTarget) {
+    const image = decodeImage(data, mimeType);
+    if (!image) {
+      send(socket, { type: 'clipboard:image:result', sessionId, ok: false, mode: 'error',
+        error: `Unsupported image clipboard payload. Supported types: ${Object.keys(IMAGE_EXTENSIONS).join(', ')}` });
+      return;
+    }
+    try {
+      const remotePath = await uploadImageOverSsh(sshTarget, IMAGE_EXTENSIONS[mimeType], image);
+      send(socket, { type: 'clipboard:image:result', sessionId, ok: true, mode: 'path', path: remotePath });
+      session.paste(remotePath);
+    } catch (err) {
+      // Never paste a path the remote side cannot open.
+      send(socket, { type: 'clipboard:image:result', sessionId, ok: false, mode: 'error',
+        error: err instanceof Error ? err.message : String(err) });
+    }
+    return;
+  }
+
   const result = await syncClipboardImageToRemote(sessionId, mimeType, data);
   send(socket, {
     type: 'clipboard:image:result',
@@ -1153,7 +1176,7 @@ async function handleClipboardImage(
     return;
   }
   if (result.path) {
-    session.write(result.path);
+    session.paste(result.path);
   }
 }
 

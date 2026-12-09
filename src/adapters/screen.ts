@@ -23,6 +23,7 @@ interface HeadlessTerminal {
   rows: number;
   cols: number;
   buffer: { active: HeadlessBuffer };
+  modes: { bracketedPasteMode: boolean };
   resize(cols: number, rows: number): void;
   dispose(): void;
   write(data: string, cb?: () => void): void;
@@ -263,6 +264,15 @@ export class HeadlessScreen {
   }
 
   /** Visible rows, scroll region and cursor, for the debug screen endpoint. */
+  /** Whether the program asked for bracketed paste (DECSET 2004). */
+  get bracketedPaste(): boolean {
+    try {
+      return Boolean(this.term.modes.bracketedPasteMode);
+    } catch {
+      return false;
+    }
+  }
+
   debugState(): { cols: number; rows: number; scroll: [number, number]; cursor: [number, number]; alt: boolean; history: string[]; lines: string[] } {
     const buf = this.term.buffer.active as unknown as {
       baseY: number; cursorX: number; cursorY: number; type?: string;
