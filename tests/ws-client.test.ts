@@ -144,6 +144,9 @@ describe('WebSocket observability', () => {
     try {
       send(desktop, { type: 'subscribe' });
       send(desktop, { type: 'resize', cols: 140, rows: 45 });
+      // Two sockets have no ordering between them: let the desktop's size land
+      // first, or the phone's resize can be handled before it and lose.
+      await vi.waitFor(() => expect(resize).toHaveBeenLastCalledWith(140, 45));
       send(phone, { type: 'subscribe' });
       send(phone, { type: 'resize', cols: 35, rows: 18 });
       await vi.waitFor(() => expect(resize).toHaveBeenLastCalledWith(35, 18));
@@ -247,6 +250,8 @@ describe('WebSocket observability', () => {
       // An idle larger viewer stays attached (like the CLI's own terminal).
       send(big, { type: 'subscribe' });
       send(big, { type: 'resize', cols: 160, rows: 45 });
+      // No ordering across sockets: let the big viewer's size land first.
+      await vi.waitFor(() => expect(resize).toHaveBeenLastCalledWith(160, 45));
       send(desktop, { type: 'subscribe' });
       send(desktop, { type: 'resize', cols: 108, rows: 35 });
       await vi.waitFor(() => expect(resize).toHaveBeenLastCalledWith(108, 35));
