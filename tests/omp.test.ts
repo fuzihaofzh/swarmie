@@ -98,11 +98,30 @@ describe('OMP integration', () => {
     pty.data(title('π > project'));
     vi.advanceTimersByTime(100);
     pty.data('\x1b]133;A\x07shell> ');
+    vi.advanceTimersByTime(100); // a bare prompt marker is trusted once quiet
     expect(adapter.info.name).toBe('my-shell-wrapper');
     expect(adapter.status).toBe('idle');
     adapter.write('codex\r');
     pty.data('OpenAI Codex (v0.144.6)');
     expect(adapter.info.name).toBe('codex');
+  });
+
+  it('keeps OMP when it marks a user message with its own OSC 133 zone split across reads', () => {
+    // pi-tui wraps each rendered user message in 133;A … 133;B 133;C 133;D;0.
+    // Taking the A for a shell prompt dropped the session back to shell mode,
+    // and every later redraw then flipped the tab between running and idle.
+    const adapter = createAdapter('my-shell-wrapper', { sessionId: 'omp-zone', toolArgs: [] });
+    adapter.start();
+    pty.data('omp v18.18.2');
+    vi.advanceTimersByTime(100);
+    expect(adapter.info.name).toBe('omp');
+    pty.data('\r\n\x1b]133;A\x07\x1b[48;2;232;232;232m do the task ');
+    pty.data('\x1b[49m\x1b]133;B\x07\x1b]133;C\x07\x1b]133;D;0\x07\r\n ⎋ Working…');
+    vi.advanceTimersByTime(1_000);
+    expect(adapter.info.name).toBe('omp');
+    pty.data('\x1b]133;A\x07 again \x1b]133;B\x07\x1b]133;C\x07\x1b]133;D;0\x07');
+    vi.advanceTimersByTime(1_000);
+    expect(adapter.info.name).toBe('omp');
   });
 
   it('does not identify OMP from paths, prose, or plain title-like text', () => {

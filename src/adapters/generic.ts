@@ -49,6 +49,12 @@ const OSC_SHELL_PROMPT_RE = new RegExp(
   `${ESC_CHAR}\\](?:133;A(?:;[^${BEL_CHAR}${ESC_CHAR}]*)?|7;file://[^${BEL_CHAR}${ESC_CHAR}]*)(?:${BEL_CHAR}|${ESC_CHAR}\\\\)`,
 );
 const AGENT_CRUISE_EXIT_LINE = 'AgentCruise exited.';
+// OSC 133;C: "command output starts". A shell only sends it after the user
+// runs a command, never right after its own prompt marker.
+const OSC_COMMAND_START = `${ESC_CHAR}]133;C`;
+const OSC_CWD_RE = new RegExp(`${ESC_CHAR}\\]7;file://`);
+/** Quiet window that separates a real shell prompt from an app's OSC 133 zone. */
+const PROMPT_ZONE_SETTLE_MS = 100;
 const INTERACTIVE_SHELLS = new Set(['sh', 'bash', 'zsh', 'fish', 'tcsh', 'csh', 'ksh', 'dash', 'pwsh', 'powershell', 'cmd']);
 const SHELL_RETURN_PROBE_INTERVAL_MS = 1_000;
 
@@ -80,6 +86,14 @@ export class GenericAdapter extends BaseAdapter {
    */
   private _shellReturnProbeTimer: ReturnType<typeof setInterval> | null = null;
   private _shellReturnProbeInFlight = false;
+  /**
+   * A bare OSC 133;A seen while an agent owns the terminal, not yet trusted.
+   * OMP wraps every rendered user message in its own A…B C D;0 zone, so an
+   * A alone does not mean the shell is back; a real prompt is followed by
+   * quiet, an app zone by 133;C within the same render. (User input is no
+   * confirmation: the viewer's automatic query replies arrive the same way.) Confirmed after PROMPT_ZONE_SETTLE_MS, cancelled by a 133;C.
+   */
+  private _pendingShellReturn: ReturnType<typeof setTimeout> | null = null;
   /**
    * Whether we're still scanning output for a startup banner. Active from launch
    * (a wrapper that boots straight into the tool prints its banner before any
@@ -140,6 +154,7 @@ export class GenericAdapter extends BaseAdapter {
 
     this.ptyProcess.onExit(({ exitCode, signal }) => {
       this.stopShellReturnProbe();
+      this.cancelPendingShellReturn();
       this.clearIdleTimer();
       this.setStatus(exitCode === 0 ? 'completed' : 'error');
       this.emitEvent('session:end', {
@@ -201,6 +216,8 @@ export class GenericAdapter extends BaseAdapter {
         || promptCandidate.includes(powerShellPromptMarker(this.sessionId, false)));
     this._powerShellPromptTail = ownPowerShellPrompt ? '' : promptCandidate.slice(-512);
     const tChunk = PROF.profiling ? PROF.nowNs() : 0n;
+    // The 133;C that closes an app's prompt zone: the pending A was not a shell.
+    if (this._pendingShellReturn && data.includes(OSC_COMMAND_START)) this.cancelPendingShellReturn();
     const hadDetectedTool = this._detectedTool !== null;
     this.detectTool(data);
     if (PROF.profiling) PROF.mark('pty.detectTool', tChunk, data.length, this.sessionId);
@@ -257,13 +274,40 @@ export class GenericAdapter extends BaseAdapter {
     // An interactive tool command can itself start a shell which emits OSC 7.
     // Do not treat that as the parent prompt while the live screen still has
     // an agent busy line or an approval card.
+    if (!this.shellPromptScreenAllowsReturn()) return false;
+
+    // A prompt marker without a cwd report may be the agent's own OSC 133
+    // zone (OMP marks each user message with A…B C D;0). Its 133;C may sit
+    // later in this chunk or in the next PTY read; only a quiet prompt is a
+    // real shell. A cwd report (OSC 7) comes from a shell, so it stays
+    // immediate, as does a prompt that already wraps a command start.
+    if (OSC_CWD_RE.test(rawCandidate)) return true;
+    const afterPrompt = rawCandidate.slice(rawCandidate.lastIndexOf(`${ESC_CHAR}]133;A`));
+    if (afterPrompt.includes(OSC_COMMAND_START)) return false;
+    this.cancelPendingShellReturn();
+    this._pendingShellReturn = setTimeout(() => {
+      this._pendingShellReturn = null;
+      if (this._detectedTool && this.shellPromptScreenAllowsReturn()) this.resetDetectedToolAtShellPrompt();
+    }, PROMPT_ZONE_SETTLE_MS);
+    this._pendingShellReturn.unref?.();
+    return false;
+  }
+
+  private shellPromptScreenAllowsReturn(): boolean {
     const screen = this.getScreenSnapshot();
     return !screen.promptVisible && !matchesBusyScreen(screen.recent);
+  }
+
+  private cancelPendingShellReturn(): void {
+    if (!this._pendingShellReturn) return;
+    clearTimeout(this._pendingShellReturn);
+    this._pendingShellReturn = null;
   }
 
   private resetDetectedToolAtShellPrompt(): void {
     if (!this._detectedTool) return;
     this.stopShellReturnProbe();
+    this.cancelPendingShellReturn();
     this._detectedTool = null;
     // Stay quiescent at the returned prompt. write() re-arms detection on the
     // next submitted command; scanning passive shell redraws here could latch
