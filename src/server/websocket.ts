@@ -1140,7 +1140,9 @@ async function handleClipboardImage(
 
   // The user ssh'd from this session's shell to another machine: the agent
   // there cannot read a file saved here, so put the image on that machine.
-  const sshTarget = session.isLocal ? parseSshCommand(await session.foregroundCommand() ?? []) : null;
+  // Any session whose PTY runs in this process (CLI- or web-created) can tell;
+  // IPC-registered sessions report null.
+  const sshTarget = parseSshCommand(await session.foregroundCommand() ?? []);
   if (sshTarget) {
     const image = decodeImage(data, mimeType);
     if (!image) {
