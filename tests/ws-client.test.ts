@@ -615,7 +615,7 @@ describe('WebSocket observability', () => {
     // [0x03][sidLen][sid][escape sequence], no offsets.
     expect(repaint[0]).toBe(0x03);
     expect(repaint.subarray(2, 2 + repaint[1]).toString('utf8')).toBe(sessionId);
-    expect(repaint.subarray(2 + repaint[1]).toString('utf8')).toMatch(/^\x1b\[0m\x1b\[1;1H/);
+    expect(repaint.subarray(2 + repaint[1]).toString('utf8')).toMatch(/^\x1b\[\?1049l\x1b\[0m\x1b\[1;1H/);
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(jsonReplays).toBe(0);
     ws.close();

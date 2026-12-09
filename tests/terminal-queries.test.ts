@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Terminal } from '@xterm/headless';
+import { HeadlessScreen } from '../src/adapters/screen.js';
 import {
   AlternateScreenStreamFilter,
   protectStatusLineRedraws,
@@ -157,6 +158,32 @@ describe('terminal escape preprocessing', () => {
     await writeTerm(term, filter.write('next'));
     expect(screenText(term)[2]).toBe('$ next');
     hook.dispose();
+  });
+
+  it('restores the screen under an overlay whose snapshot a resync threw away', async () => {
+    // AgentCruise's config panel is open (server mirror on the alternate screen)
+    // when the browser resyncs: the filter is reset and its snapshot is gone.
+    // The server's repaint must hand back the normal screen too, or closing the
+    // panel leaves it painted over the agent until the next full reload.
+    const source = new HeadlessScreen(30, 6);
+    source.write('\x1b[1;32magent\x1b[0m output\r\nidle prompt > ');
+    source.write('\x1b[?1049h\x1b[HPANEL loops 1\r\nPANEL delay 2');
+
+    const term = new Terminal({ cols: 30, rows: 6, scrollback: 100, allowProposedApi: true });
+    const filter = new AlternateScreenStreamFilter();
+    const hook = installAlternateScreenSnapshot(term, filter);
+    await writeTerm(term, filter.write('stale before the gap'));
+    filter.reset(); // resync
+    await writeTerm(term, filter.write(utf8(source.serializeViewport())));
+    expect(screenText(term).slice(0, 2)).toEqual(['PANEL loops 1', 'PANEL delay 2']);
+
+    await writeTerm(term, filter.write('\x1b[?1049l')); // panel closes; the agent stays idle
+    source.write('\x1b[?1049l');
+    expect(screenText(term)).toEqual(source.getViewportText().split('\n').map((l) => l.trimEnd()));
+    expect(screenText(term)[0]).toBe('agent output');
+    expect(term.buffer.active.getLine(term.buffer.active.baseY)!.getCell(0)!.getFgColor()).toBe(2);
+    hook.dispose();
+    source.dispose();
   });
 
   it('restores wide CJK text under an overlay byte-for-byte', async () => {

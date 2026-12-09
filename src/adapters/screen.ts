@@ -212,55 +212,75 @@ export class HeadlessScreen {
    */
   serializeViewport(): string {
     try {
-      const buf = this.term.buffer.active as unknown as {
-        baseY: number;
-        cursorX: number;
-        cursorY: number;
-        getLine(y: number): HeadlessLine | undefined;
-        getNullCell(): HeadlessCell;
-      };
-      const cell = buf.getNullCell();
-      let out = '\x1b[0m';
-      for (let row = 0; row < this._rows; row++) {
-        out += `\x1b[${row + 1};1H`;
-        const line = buf.getLine(buf.baseY + row);
-        if (!line) {
-          out += '\x1b[0m\x1b[K';
-          continue;
-        }
-        // Last cell that must be written explicitly; everything after it is
-        // a default blank and is cleared with one EL.
-        let last = -1;
-        for (let x = Math.min(line.length, this._cols) - 1; x >= 0; x--) {
-          if (!line.getCell(x, cell)) continue;
-          const chars = cell.getChars();
-          if ((chars !== '' && chars !== ' ') || !cell.isBgDefault() || cell.isInverse()
-            || cell.isUnderline() || cell.isStrikethrough() || cell.isOverline()) {
-            last = x;
-            break;
-          }
-        }
-        let sgr = '0';
-        for (let x = 0; x <= last; x++) {
-          if (!line.getCell(x, cell)) continue;
-          if (cell.getWidth() === 0) continue; // right half of a wide char
-          const next = cellSgr(cell);
-          if (next !== sgr) {
-            out += `\x1b[${next}m`;
-            sgr = next;
-          }
-          out += cell.getChars() || ' ';
-        }
-        out += '\x1b[0m\x1b[K';
+      const buffers = this.term.buffer as unknown as { active: PaintBuffer; normal: PaintBuffer };
+      const active = buffers.active;
+      let out = '';
+      if (active.type === 'alternate') {
+        // The app is on the alternate screen (a full-screen TUI, AgentCruise's
+        // config panel, OMP's resize borrow). A repaint of only the visible
+        // rows would leave the viewer without the screen underneath: its
+        // alternate-screen emulation (keep-in-scrollback mode) lost its
+        // snapshot on the resync, so the app's later exit had nothing to paint
+        // back and the overlay stayed on screen until the next full reload.
+        // Paint the normal screen first, then enter the alternate screen and
+        // paint that: the viewer snapshots the right screen for the exit
+        // (emulated), or holds both buffers like the mirror does (real).
+        out += '\x1b[?1049l' + this.paintRows(buffers.normal);
+        out += `\x1b[${buffers.normal.cursorY + 1};${buffers.normal.cursorX + 1}H`;
+        out += '\x1b[?1049h';
+      } else {
+        // Leave an alternate screen the viewer still believes is active (its
+        // exit fell into the resync gap), so the next entry snapshots afresh.
+        out += '\x1b[?1049l';
       }
+      out += this.paintRows(active);
       // DECSTBM homes the cursor, so it goes before the final CUP.
       const region = this.scrollRegion();
       out += region ? `\x1b[${region.top + 1};${region.bottom + 1}r` : '\x1b[r';
-      out += `\x1b[${buf.cursorY + 1};${buf.cursorX + 1}H`;
+      out += `\x1b[${active.cursorY + 1};${active.cursorX + 1}H`;
       return out;
     } catch {
       return '';
     }
+  }
+
+  /** Every visible row of `buf` via absolute CUP + SGR runs, trailing blanks erased with EL. */
+  private paintRows(buf: PaintBuffer): string {
+    const cell = buf.getNullCell();
+    let out = '\x1b[0m';
+    for (let row = 0; row < this._rows; row++) {
+      out += `\x1b[${row + 1};1H`;
+      const line = buf.getLine(buf.baseY + row);
+      if (!line) {
+        out += '\x1b[0m\x1b[K';
+        continue;
+      }
+      // Last cell that must be written explicitly; everything after it is
+      // a default blank and is cleared with one EL.
+      let last = -1;
+      for (let x = Math.min(line.length, this._cols) - 1; x >= 0; x--) {
+        if (!line.getCell(x, cell)) continue;
+        const chars = cell.getChars();
+        if ((chars !== '' && chars !== ' ') || !cell.isBgDefault() || cell.isInverse()
+          || cell.isUnderline() || cell.isStrikethrough() || cell.isOverline()) {
+          last = x;
+          break;
+        }
+      }
+      let sgr = '0';
+      for (let x = 0; x <= last; x++) {
+        if (!line.getCell(x, cell)) continue;
+        if (cell.getWidth() === 0) continue; // right half of a wide char
+        const next = cellSgr(cell);
+        if (next !== sgr) {
+          out += `\x1b[${next}m`;
+          sgr = next;
+        }
+        out += cell.getChars() || ' ';
+      }
+      out += '\x1b[0m\x1b[K';
+    }
+    return out;
   }
 
   /** Visible rows, scroll region and cursor, for the debug screen endpoint. */
@@ -334,6 +354,15 @@ interface HeadlessCell {
   isInvisible(): number;
   isStrikethrough(): number;
   isOverline(): number;
+}
+
+interface PaintBuffer {
+  type?: string;
+  baseY: number;
+  cursorX: number;
+  cursorY: number;
+  getLine(y: number): HeadlessLine | undefined;
+  getNullCell(): HeadlessCell;
 }
 
 interface HeadlessLine {
