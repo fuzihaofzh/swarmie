@@ -32,6 +32,7 @@ const BROWSER_MESSAGE_TYPES = new Set([
   'set:autoCompact',
   'set:repeat',
   'set:tags',
+  'set:tabOrder',
   'set:autoCompactMinutes',
   'mark:seen',
   'claim:size',
@@ -343,7 +344,7 @@ export function setupWebSocket(app: FastifyInstance, manager: SessionManager, au
         sentSessionList = true;
         dashboardClients.add(socket);
         const sessionList: SessionSummary[] = manager.getSessionSummaries();
-        send(socket, { type: 'session:list', sessions: sessionList });
+        send(socket, { type: 'session:list', sessions: sessionList, tabOrder: manager.getTabOrder() });
       }
     };
 
@@ -1084,6 +1085,12 @@ function handleMessage(
           broadcast(dashboardClients, { type: 'session:settings', sessionId, settings: sessionSettingsPayload(session) });
         }
       }
+      break;
+    }
+    case 'set:tabOrder': {
+      if (isTerminalSocket) break;
+      const ids = manager.setTabOrder(msg.ids as string[]);
+      if (ids) broadcast(dashboardClients, { type: 'session:tabOrder', ids });
       break;
     }
     case 'set:autoCompactMinutes': {

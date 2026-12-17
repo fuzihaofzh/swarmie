@@ -441,12 +441,15 @@ export class ServerConnection {
     const serverUrl = this.serverUrl;
 
     switch (msg.type) {
+      case 'session:tabOrder':
+        if (Array.isArray(msg.ids)) store.setTabOrder(serverUrl, msg.ids);
+        break;
       case 'session:list': {
         const sessions = (msg.sessions as SessionSummary[]).map((s) => ({
           ...s,
           serverUrl,
         }));
-        store.setServerSessions(serverUrl, sessions);
+        store.setServerSessions(serverUrl, sessions, Array.isArray(msg.tabOrder) ? msg.tabOrder : []);
         void this.restoreLegacyIdleTimes(sessions);
         this.sendAutoCompactMinutes(useUIStore.getState().autoCompactMinutes);
         for (const session of useSessionStore.getState().sessions.filter((s) => s.serverUrl === serverUrl)) {

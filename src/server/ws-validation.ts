@@ -46,6 +46,8 @@ export function isWSMessage(value: unknown): value is WSMessage {
   const m = value;
   if (m.type === 'ping' || m.type === 'subscribe:all') return true;
   if (m.type === 'event') return validEvent(m.event);
+  if (m.type === 'set:tabOrder') return Array.isArray(m.ids) && m.ids.length >= 2
+    && m.ids.every(sessionId) && new Set(m.ids).size === m.ids.length;
   if (m.type === 'set:autoCompactMinutes') return number(m.minutes);
   if (!sessionId(m.sessionId)) return false;
   switch (m.type) {

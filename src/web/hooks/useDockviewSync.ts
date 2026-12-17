@@ -1,4 +1,6 @@
 import { useEffect, useRef } from 'react';
+import { applyTabOrders } from '../syncedTabs';
+import type { ServerConnection } from './useWebSocket';
 import type { DockviewApi } from 'dockview';
 import { useSessionStore, type SessionSummary } from './useSessions';
 import { useUIStore } from './useUI';
@@ -65,7 +67,7 @@ function ensureNewSessionPanel(api: DockviewApi) {
  * - Dockview active panel changed → update Zustand
  * - showNewSession → add/activate new-session panel
  */
-export function useDockviewSync(api: DockviewApi | null) {
+export function useDockviewSync(api: DockviewApi | null, getConnection: (url: string) => ServerConnection | undefined) {
   const prevSessionIdsRef = useRef<Set<string>>(new Set());
   const suppressZustandSync = useRef(false);
 
@@ -373,6 +375,40 @@ export function useDockviewSync(api: DockviewApi | null) {
       useUIStore.getState().setShowNewSession(true);
     }
   }, [api]);
+
+  // Apply after local layout restoration, including when the socket won
+  // the race with Dockview initialization. Never publish a restored layout.
+  useEffect(() => {
+    if (!api) return;
+    let applying = false;
+    const apply = () => {
+      if (useUIStore.getState().tileLayoutEnabled) return;
+      const { sessions, tabOrders } = useSessionStore.getState();
+      applying = true;
+      try {
+        applyTabOrders(api, sessions, tabOrders);
+      } finally {
+        applying = false;
+      }
+    };
+    const moves = api.onDidMovePanel(({ panel, from }) => {
+      if (applying || useUIStore.getState().tileLayoutEnabled || panel.group !== from) return;
+      const { sessions } = useSessionStore.getState();
+      const moved = sessions.find((s) => s.id === panel.id);
+      if (!moved) return;
+      const owned = new Set(sessions.filter((s) => s.serverUrl === moved.serverUrl).map((s) => s.id));
+      const ids = from.panels.map((p) => p.id).filter((id) => owned.has(id));
+      if (ids.length >= 2) getConnection(moved.serverUrl)?.send({ type: 'set:tabOrder', ids });
+    });
+    const unsubscribe = useSessionStore.subscribe((state, previous) => {
+      if (state.tabOrders !== previous.tabOrders || state.archivedSessionIds !== previous.archivedSessionIds) apply();
+    });
+    apply();
+    return () => {
+      moves.dispose();
+      unsubscribe();
+    };
+  }, [api, getConnection]);
 
   // When sessions change and there are none left, auto-show new session panel.
   // Skip the very first render (sessions empty before WS connects) by using a ref.

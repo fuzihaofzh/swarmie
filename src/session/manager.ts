@@ -1,3 +1,4 @@
+import { mergeTabOrder } from '../tabOrder.js';
 import { EventEmitter } from 'node:events';
 import { Session, type SessionSettingsPatch } from './session.js';
 import type { BaseAdapter } from '../adapters/base.js';
@@ -6,6 +7,20 @@ import type { SessionSummary } from './types.js';
 
 export class SessionManager extends EventEmitter {
   private sessions = new Map<string, Session>();
+  private tabOrder?: string[];
+
+  getTabOrder(): string[] | undefined {
+    return this.tabOrder;
+  }
+
+  setTabOrder(ids: string[]): string[] | undefined {
+    const current = this.tabOrder ?? [...this.sessions.keys()];
+    const next = mergeTabOrder(current, ids);
+    if (this.tabOrder && next.every((id, i) => id === current[i])) return;
+    this.tabOrder = next;
+    return next;
+  }
+
   private autoCompactMinutes = 60;
 
   addSession(id: string, name: string, adapter: BaseAdapter, opts?: { cwd?: string; hostname?: string }): Session {
@@ -16,6 +31,7 @@ export class SessionManager extends EventEmitter {
       this.emit('event', event);
     });
 
+    if (!this.sessions.has(id)) this.tabOrder?.push(id);
     this.sessions.set(id, session);
     this.emit('session:added', session.summary);
 
@@ -27,6 +43,8 @@ export class SessionManager extends EventEmitter {
     if (session) {
       session.removeAllListeners();
       this.sessions.delete(id);
+      this.tabOrder = this.tabOrder?.filter((item) => item !== id);
+      if (!this.sessions.size) this.tabOrder = undefined;
       this.emit('session:removed', id);
     }
   }

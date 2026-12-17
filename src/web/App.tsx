@@ -12,6 +12,7 @@ import { WsContext, useWsContext, type WsFunctions } from './contexts/WsContext'
 import { DockviewTerminalPanel } from './components/DockviewTerminalPanel';
 import { DockviewNewSessionPanel } from './components/DockviewNewSessionPanel';
 import { DockviewCustomTab, DockviewNewSessionTab, NEW_SESSION_PANEL_ID } from './components/DockviewCustomTab';
+import { orderedTabs } from './syncedTabs';
 import { useDockviewSync } from './hooks/useDockviewSync';
 import { useMRU } from './hooks/useMRU';
 import { TabSwitcher } from './components/TabSwitcher';
@@ -325,7 +326,8 @@ export function App() {
     for (const panel of api.panels) {
       if (!wanted.has(panel.id)) api.removePanel(panel);
     }
-    const layout = buildTabbedLayout(api, panelIds);
+    const { sessions, tabOrders } = useSessionStore.getState();
+    const layout = buildTabbedLayout(api, orderedTabs(panelIds, sessions, tabOrders));
     if (!layout) return false;
     const activeSessionId = useSessionStore.getState().activeSessionId;
     api.fromJSON(layout, { reuseExistingPanels: true });
@@ -367,7 +369,7 @@ export function App() {
   }, [currentTheme]);
 
   // Sync Zustand ↔ Dockview
-  useDockviewSync(api);
+  useDockviewSync(api, wsFunctions.getConnection);
 
   // MRU tracking for Ctrl+Tab switcher
   const mruRef = useMRU();

@@ -127,6 +127,40 @@ describe('WebSocket observability', () => {
     await serverClose();
   });
 
+  it('broadcasts tab order to other dashboards and restores it on reconnect', async () => {
+    const ids = ['tab-a', 'tab-b', 'tab-c'];
+    for (const id of ids) {
+      manager.addSession(id, id, new RemoteAdapter({ sessionId: id, toolArgs: [] }, {
+        name: 'codex', displayName: 'Codex', icon: '', command: 'codex', supportsStructured: true,
+      }));
+    }
+    const connect = async () => {
+      const ws = trackSocket(new WebSocket(wsUrl, [WS_PROTOCOL]));
+      const messages: Array<{ type: string; ids?: string[]; tabOrder?: string[] }> = [];
+      ws.on('message', (data) => messages.push(JSON.parse(data.toString())));
+      await waitForSocketOpen(ws);
+      ws.send(JSON.stringify({ type: 'subscribe:all' }));
+      await vi.waitFor(() => expect(messages.some((m) => m.type === 'session:list')).toBe(true));
+      return { ws, messages };
+    };
+    try {
+      const desktop = await connect();
+      const phone = await connect();
+      const reversed = [...ids].reverse();
+      desktop.ws.send(JSON.stringify({ type: 'set:tabOrder', ids: ['tab-c', 'tab-a'] }));
+      await vi.waitFor(() => expect(phone.messages.find((m) => m.type === 'session:tabOrder')?.ids).toEqual(reversed));
+      phone.ws.close();
+      const reopened = await connect();
+      expect(reopened.messages.find((m) => m.type === 'session:list')?.tabOrder).toEqual(reversed);
+      reopened.ws.send(JSON.stringify({ type: 'set:tabOrder', ids }));
+      await vi.waitFor(() => expect(desktop.messages.filter((m) => m.type === 'session:tabOrder').at(-1)?.ids).toEqual(ids));
+      desktop.ws.close();
+      reopened.ws.close();
+    } finally {
+      for (const id of ids) manager.removeSession(id);
+    }
+  });
+
   it('shares the PTY grid and releases a phone size on unsubscribe without closing its socket', async () => {
     const id = 'size-desktop-phone';
     const adapter = new RemoteAdapter({ sessionId: id, toolArgs: [] }, {

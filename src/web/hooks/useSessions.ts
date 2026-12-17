@@ -48,6 +48,8 @@ interface SessionState {
   events: Record<string, NormalizedEvent[]>;
   activeSessionId: string | null;
   archivedSessionIds: string[];
+  tabOrders: Record<string, string[]>;
+  setTabOrder: (serverUrl: string, ids: string[]) => void;
 
   setSessions: (sessions: SessionSummary[]) => void;
   addSession: (session: SessionSummary) => void;
@@ -69,7 +71,7 @@ interface SessionState {
   _setSeenLocal: (sessionId: string) => void;
   _applySessionSettingsLocal: (sessionId: string, patch: SessionSettingsPatch) => void;
   /** Replace all sessions from a given server */
-  setServerSessions: (serverUrl: string, sessions: SessionSummary[]) => void;
+  setServerSessions: (serverUrl: string, sessions: SessionSummary[], tabOrder?: string[]) => void;
   /** Remove all sessions for a disconnected server */
   removeServerSessions: (serverUrl: string) => void;
 }
@@ -235,6 +237,10 @@ export function useSessionEvents(sessionId: string): NormalizedEvent[] {
 
 export const useSessionStore = create<SessionState>((set) => ({
   sessions: [],
+  tabOrders: {},
+  setTabOrder: (serverUrl, ids) => set((state) => ({
+    tabOrders: { ...state.tabOrders, [serverUrl]: ids },
+  })),
   events: {},
   activeSessionId: loadActiveSessionId(),
   archivedSessionIds: loadArchivedSessionIds(),
@@ -554,7 +560,7 @@ export const useSessionStore = create<SessionState>((set) => ({
       return { sessions };
     }),
 
-  setServerSessions: (serverUrl, incoming) =>
+  setServerSessions: (serverUrl, incoming, tabOrder = []) =>
     set((state) => {
       const saved = loadSessionSettingsMap();
       const tagged = incoming.map((s) => applySavedSettings({ ...s, serverUrl }, saved));
@@ -563,7 +569,7 @@ export const useSessionStore = create<SessionState>((set) => ({
       const sessions = [...others, ...tagged];
       const archived = new Set(state.archivedSessionIds);
       const activeSessionId = activeSessionIdFor(sessions, state.activeSessionId, archived);
-      return { sessions, activeSessionId };
+      return { sessions, activeSessionId, tabOrders: { ...state.tabOrders, [serverUrl]: tabOrder } };
     }),
 
   removeServerSessions: (serverUrl) =>
@@ -582,8 +588,10 @@ export const useSessionStore = create<SessionState>((set) => ({
         removed.some((s) => s.id === state.activeSessionId)
           ? firstUnarchivedSessionId(sessions, archived)
           : state.activeSessionId;
-      return { sessions, events, activeSessionId, archivedSessionIds };
-  }),
+      const tabOrders = { ...state.tabOrders };
+      delete tabOrders[serverUrl];
+      return { sessions, events, activeSessionId, archivedSessionIds, tabOrders };
+    }),
 }));
 
 useSessionStore.subscribe((state, previous) => {
