@@ -7,7 +7,9 @@ import { CanvasAddon } from '@xterm/addon-canvas';
 import '@xterm/xterm/css/xterm.css';
 import { useUIStore } from '../hooks/useUI';
 import { TerminalImageLayer } from '../terminalImages';
-import { createTerminalLinkProvider, isTerminalLinkOpenModifier } from '../terminalLinks';
+import {
+  createTerminalLinkProvider, isPlainLinkClick, isTerminalLinkOpenModifier, TerminalLinkClicks,
+} from '../terminalLinks';
 import { openTerminalLink, openTerminalUri } from '../terminalLinkOpen';
 import { detectMath, renderMath, cellWidthOf, type MathItem } from '../latex';
 import { themes } from '../themes';
@@ -441,6 +443,7 @@ export function TerminalView({
       const reportLinkError = (error: unknown) => {
         showLinkNotice(error instanceof Error ? error.message : 'Failed to open link');
       };
+      const linkClicks = new TerminalLinkClicks();
       const term = new Terminal({
         cursorBlink: true,
         fontSize: fontSizeRef.current,
@@ -452,22 +455,29 @@ export function TerminalView({
         macOptionIsMeta: false,
         scrollOnOutput: false,
         scrollback: TERMINAL_SCROLLBACK_LINES,
-        // OSC 8 hyperlinks normally demand a confirm() and open on plain click.
-        // Route them through the same Cmd/Ctrl+click path as detected links.
+        // xterm always shows OSC 8 hyperlinks as clickable (underline + pointer),
+        // so a plain click opens web targets. Files launch an app on the server
+        // machine, so those still need Cmd/Ctrl+click, like detected links.
         linkHandler: {
           allowNonHttpProtocols: true,
-          activate: (event, text) => {
-            if (!isTerminalLinkOpenModifier(event)) return;
-            void openTerminalUri(text, sessionId).catch(reportLinkError);
-          },
+          activate: () => {},
+          hover: (_event, uri) => linkClicks.hover((click) => {
+            if (isTerminalLinkOpenModifier(click)
+              || (isPlainLinkClick(click) && /^https?:/i.test(uri.trim()))) {
+              void openTerminalUri(uri, sessionId).catch(reportLinkError);
+            }
+          }),
+          leave: () => linkClicks.leave(),
         },
       });
 
       const fitAddon = new FitAddon();
       term.loadAddon(fitAddon);
       term.open(el);
+      linkClicks.attach(el);
 
       term.registerLinkProvider(createTerminalLinkProvider(term, {
+        clicks: linkClicks,
         onActivate: (match) => {
           void openTerminalLink(match, sessionId).catch(reportLinkError);
         },

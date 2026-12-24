@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest';
-import { detectTerminalLinks, isTerminalLinkOpenModifier } from '../src/web/terminalLinks.js';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  detectTerminalLinks, isPlainLinkClick, isTerminalLinkOpenModifier, TerminalLinkClicks,
+} from '../src/web/terminalLinks.js';
 
 function texts(line: string) {
   return detectTerminalLinks(line).map((link) => link.text);
@@ -78,5 +80,41 @@ describe('detectTerminalLinks', () => {
     expect(isTerminalLinkOpenModifier({ metaKey: false, ctrlKey: true }, 'Linux x86_64')).toBe(true);
     expect(isTerminalLinkOpenModifier({ metaKey: true, ctrlKey: false }, 'Linux x86_64')).toBe(true);
     expect(isTerminalLinkOpenModifier({ metaKey: false, ctrlKey: false }, 'Win32')).toBe(false);
+  });
+});
+
+describe('TerminalLinkClicks', () => {
+  const at = (x: number, button = 0) => ({ clientX: x, clientY: 5, button }) as MouseEvent;
+
+  it('opens the pressed link even when a redraw replaces it before release', () => {
+    const clicks = new TerminalLinkClicks();
+    const open = vi.fn();
+    clicks.hover(open);
+    clicks.handleMouseDown(at(10));
+    clicks.leave();
+    clicks.hover(vi.fn());
+    clicks.handleMouseUp(at(11));
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores drags, other buttons, and presses outside a link', () => {
+    const clicks = new TerminalLinkClicks();
+    const open = vi.fn();
+    clicks.hover(open);
+    clicks.handleMouseDown(at(10));
+    clicks.handleMouseUp(at(60));
+    clicks.handleMouseDown(at(10, 2));
+    clicks.handleMouseUp(at(10, 2));
+    clicks.leave();
+    clicks.handleMouseDown(at(10));
+    clicks.handleMouseUp(at(10));
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it('treats only an unmodified first click as plain', () => {
+    const plain = { metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, detail: 1 };
+    expect(isPlainLinkClick(plain)).toBe(true);
+    expect(isPlainLinkClick({ ...plain, detail: 2 })).toBe(false);
+    expect(isPlainLinkClick({ ...plain, shiftKey: true })).toBe(false);
   });
 });

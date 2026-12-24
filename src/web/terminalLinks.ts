@@ -186,6 +186,60 @@ export function isTerminalLinkOpenModifier(
   return isMac ? event.metaKey : event.ctrlKey || event.metaKey;
 }
 
+/** How far (px) the pointer may travel between press and release of a click. */
+const CLICK_SLOP_PX = 4;
+
+export type TerminalLinkClickHandler = (event: MouseEvent) => void;
+
+/**
+ * Turns a press + release on a hovered link into one click.
+ *
+ * xterm's own `activate` only fires when the link object is identical on
+ * mousedown and mouseup, but it rebuilds that object every time the row is
+ * re-rendered. In a TUI that keeps redrawing, clicks are therefore dropped at
+ * random. Remembering what was under the pointer at mousedown avoids that.
+ */
+export class TerminalLinkClicks {
+  private hovered: TerminalLinkClickHandler | null = null;
+  private pressed: { open: TerminalLinkClickHandler; x: number; y: number } | null = null;
+
+  hover(open: TerminalLinkClickHandler): void {
+    this.hovered = open;
+  }
+
+  leave(): void {
+    this.hovered = null;
+  }
+
+  attach(element: HTMLElement): void {
+    // Capture: xterm stops propagation of some events while an app tracks the mouse.
+    element.addEventListener('mousedown', (event) => this.handleMouseDown(event), true);
+    element.addEventListener('mouseup', (event) => this.handleMouseUp(event), true);
+  }
+
+  handleMouseDown(event: MouseEvent): void {
+    this.pressed = event.button === 0 && this.hovered
+      ? { open: this.hovered, x: event.clientX, y: event.clientY }
+      : null;
+  }
+
+  handleMouseUp(event: MouseEvent): void {
+    const pressed = this.pressed;
+    this.pressed = null;
+    if (!pressed || event.button !== 0) return;
+    // A drag is a text selection, not a click.
+    if (Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) > CLICK_SLOP_PX) return;
+    pressed.open(event);
+  }
+}
+
+/** An unmodified first click; double-clicks and Shift/Alt clicks select text. */
+export function isPlainLinkClick(
+  event: Pick<MouseEvent, 'metaKey' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'detail'>,
+): boolean {
+  return !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.detail <= 1;
+}
+
 /**
  * Collect the physical rows that make up the logical line containing `row`.
  * xterm marks continuation rows with `isWrapped`; the extra space heuristic
@@ -272,6 +326,7 @@ function mapStringIndex(
 export interface TerminalLinkProviderOptions {
   /** Called only for Cmd/Ctrl+click on a detected link. */
   onActivate: (link: TerminalLinkMatch) => void;
+  clicks: TerminalLinkClicks;
 }
 
 /**
@@ -305,17 +360,23 @@ export function createTerminalLinkProvider(
         const link: ILink = {
           range,
           text: match.text,
-          // xterm replaces this object on hover; mutate the live decorations.
           decorations: { underline: false, pointerCursor: false },
-          activate(event) {
-            if (!isTerminalLinkOpenModifier(event)) return;
-            options.onActivate(match);
-          },
+          // Clicks go through TerminalLinkClicks, which survives re-renders.
+          activate() {},
           hover(event) {
-            if (!link.decorations) return;
-            const open = isTerminalLinkOpenModifier(event);
-            link.decorations.underline = open;
-            link.decorations.pointerCursor = open;
+            options.clicks.hover((click) => {
+              if (isTerminalLinkOpenModifier(click)) options.onActivate(match);
+            });
+            if (!isTerminalLinkOpenModifier(event)) return;
+            // xterm installs the live decorations right after this callback.
+            queueMicrotask(() => {
+              if (!link.decorations) return;
+              link.decorations.underline = true;
+              link.decorations.pointerCursor = true;
+            });
+          },
+          leave() {
+            options.clicks.leave();
           },
         };
         links.push(link);
