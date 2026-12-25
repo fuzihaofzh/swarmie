@@ -57,6 +57,8 @@ const OSC_CWD_RE = new RegExp(`${ESC_CHAR}\\]7;file://`);
 const PROMPT_ZONE_SETTLE_MS = 100;
 const INTERACTIVE_SHELLS = new Set(['sh', 'bash', 'zsh', 'fish', 'tcsh', 'csh', 'ksh', 'dash', 'pwsh', 'powershell', 'cmd']);
 const SHELL_RETURN_PROBE_INTERVAL_MS = 1_000;
+/** Recent stripped output kept for banner matching (enough for any startup banner). */
+const DETECT_WINDOW_CHARS = 8000;
 
 function isInteractiveShellCommand(command: string): boolean {
   return INTERACTIVE_SHELLS.has(shellBasename(command));
@@ -440,13 +442,12 @@ export class GenericAdapter extends BaseAdapter {
       .replace(CONTROL_CHARS_RE, ' ');
     allText.push(stripped);
 
-    this._detectBuf += allText.join(' ');
-
-    // Cap buffer
-    if (this._detectBuf.length > 8000) {
-      this._detectActive = false;
-      return;
-    }
+    // Keep a rolling window rather than giving up after a fixed amount of
+    // output: a wrapper can sit in front of the tool for a long time, e.g.
+    // AgentCruise on standby redraws its status line every second until a
+    // remote `agentcruise ctl … start` launches the agent, with no Enter typed
+    // in this terminal to re-arm the scan.
+    this._detectBuf = (this._detectBuf + allText.join(' ')).slice(-DETECT_WINDOW_CHARS);
 
     for (const sig of TOOL_SIGNATURES) {
       if ((sig.tool === 'omp' && hasOmpTitle) || sig.pattern.test(this._detectBuf)) {

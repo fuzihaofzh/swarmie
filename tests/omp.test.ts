@@ -131,6 +131,20 @@ describe('OMP integration', () => {
     pty.data(title('user@host:/work/omp'));
     expect(adapter.info.name).toBe('my-shell-wrapper');
   });
+
+  it('detects OMP launched by a wrapper after a long standby with no Enter typed', () => {
+    const adapter = createAdapter('zsh', { sessionId: 'omp-after-standby', toolArgs: [] });
+    adapter.start();
+    adapter.write('agentcruise\r');
+    // AgentCruise on standby redraws its status line every second until a
+    // remote `agentcruise ctl … start` launches the agent.
+    for (let i = 0; i < 400; i++) {
+      pty.data(`\r\x1b[2K AgentCruise  Claude  ⏸ standby · agent (unset) · task (unset) · 00:${String(i % 60).padStart(2, '0')}  idle ${i}s`);
+    }
+    expect(adapter.info.name).toBe('zsh');
+    pty.data(title('π ⠋ Fix bug'));
+    expect(adapter.info.name).toBe('omp');
+  });
 });
 
 describe('OMP state manifest', () => {
