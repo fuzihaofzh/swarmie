@@ -40,7 +40,7 @@ export interface RawDetection {
 }
 
 export class AgentStateDetector {
-  private readonly manifestsByAgent = new Map<string, CompiledManifest>();
+  private manifestsByAgent = new Map<string, CompiledManifest>();
   private readonly fallbackManifest: CompiledManifest;
 
   constructor(
@@ -48,14 +48,21 @@ export class AgentStateDetector {
     fallbackManifest: AgentStateManifest = genericApprovalManifest,
   ) {
     this.fallbackManifest = compileManifest(fallbackManifest);
+    this.setManifests(manifests);
+  }
+
+  /** Swap the rule set of a running detector. Throws without changing it if a manifest is invalid. */
+  setManifests(manifests: AgentStateManifest[]): void {
+    const next = new Map<string, CompiledManifest>();
     for (const definition of manifests) {
       const manifest = compileManifest(definition);
       for (const name of [definition.id, ...(definition.aliases ?? [])]) {
         const key = name.toLocaleLowerCase();
-        if (this.manifestsByAgent.has(key)) throw new Error(`duplicate agent manifest alias: ${name}`);
-        this.manifestsByAgent.set(key, manifest);
+        if (next.has(key)) throw new Error(`duplicate agent manifest alias: ${name}`);
+        next.set(key, manifest);
       }
     }
+    this.manifestsByAgent = next;
   }
 
   detect(agent: string, input: DetectionInput, options?: { includeText?: boolean; now?: number }): RawDetection {

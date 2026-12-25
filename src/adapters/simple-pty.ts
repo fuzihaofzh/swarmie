@@ -39,7 +39,7 @@ export abstract class SimplePtyAdapter extends BaseAdapter {
       cols: this.cols,
       rows: this.rows,
       cwd: this.cwd,
-      env: buildSpawnEnv(),
+      env: buildSpawnEnv(this.sessionId),
     });
     this.startCwdTracking(this.ptyProcess.pid);
 

@@ -304,6 +304,7 @@ export function WorkspaceAgentPanel() {
                 <span className="workspace-agent-icon"><ToolIcon tool={session.tool} status={session.status} /></span>
                 <span className="workspace-agent-copy">
                   <span className="workspace-agent-name">{sessionDisplayLabel(session, sessions)}</span>
+                  {session.title && <span className="workspace-agent-task" title={session.title}>{session.title}</span>}
                   <span className="workspace-agent-meta">{statusLabel(session.status)} · {elapsedLabel(session.startTime, now)} · {session.tool} · {sessionWorkspacePath(session, sessions)} · {sessionHostLabel(session, sessions) ?? session.hostname}</span>
                   {explanations[session.id] && <span className="workspace-agent-explanation">{explanations[session.id]}</span>}
                 </span>

@@ -155,7 +155,10 @@ export function TabSwitcher({ mruRef }: TabSwitcherProps) {
               }}
             >
               <ToolIcon tool={s.tool} status={s.status} />
-              <span className="tab-switcher-name">{sessionDisplayLabel(s, sessions)}</span>
+              <span className="tab-switcher-name">
+                {sessionDisplayLabel(s, sessions)}
+                {s.title && <span className="tab-switcher-task"> {s.title}</span>}
+              </span>
               <span
                 className="tab-switcher-toggle"
                 onClick={(e) => {

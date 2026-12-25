@@ -8,6 +8,7 @@ import type {
   AutomationActionData,
 } from '../adapters/types.js';
 import type { SessionInfo, SessionSummary } from './types.js';
+import { CLAUDE_STASH_KEY, readClaudeComposer, type ClaudeComposer } from './claude-draft.js';
 import * as PROF from '../server/profile.js';
 import { getDefaultHostTag, getSystemDisplayHostname } from './host.js';
 
@@ -89,6 +90,14 @@ const AUTO_APPROVE_PRESS_COOLDOWN_MS = 1500;
 const AUTO_APPROVE_FAST_PRESSES = 2;
 const AUTO_APPROVE_SLOW_COOLDOWN_MS = 30_000;
 const AUTO_APPROVE_RESET_MS = 2000;
+// An unsent draft takes focus away from Claude's approval card. Auto-approve
+// stashes it, answers, and puts it back (see claude-draft.ts).
+// - DRAFT_SETTLE_MS: the draft must be untouched this long before we stash it,
+//   so keystrokes of someone still typing don't land in the focused card.
+// - DRAFT_KEY_COOLDOWN_MS: gap between Ctrl+S presses; the key is a toggle, so
+//   the screen has to show the result of one press before the next.
+const DRAFT_SETTLE_MS = 2000;
+const DRAFT_KEY_COOLDOWN_MS = 1500;
 // A verified prompt normally disappears about one frame after the first
 // auto-approve press. Do not publish that short internal state as a user-facing
 // bell: by the time someone opens the tab there is nothing left to act on.
@@ -186,6 +195,10 @@ export class Session extends EventEmitter {
   readonly adapter: BaseAdapter;
   /** Local sessions have their PTY size controlled by the CLI terminal, not web */
   isLocal = false;
+  /** How to start this session again. Unset for sessions owned by another process. */
+  launch?: { tool: string; args: string[] };
+  /** The session whose agent started this one. */
+  parentId?: string;
   autoApprove = false;
   autoCompact = false;
   repeatEnabled = false;
@@ -231,6 +244,12 @@ export class Session extends EventEmitter {
   private _autoApproveRuleId: string | null = null;
   private _autoApproveNotificationTimer: ReturnType<typeof setTimeout> | null = null;
   private _publishingDeferredAutoApprovePrompt = false;
+  /** We stashed the user's draft and still owe them a restore. */
+  private _draftStashPending = false;
+  private _draftKeyAt = 0;
+  private _draftText = '';
+  private _draftChangedAt = 0;
+  private _lastUserInputAt = 0;
   private _autoCompactTimer: ReturnType<typeof setTimeout> | null = null;
   private _repeatTimer: ReturnType<typeof setTimeout> | null = null;
   private _repeatClearTimer: ReturnType<typeof setTimeout> | null = null;
@@ -248,6 +267,7 @@ export class Session extends EventEmitter {
   private _submittingMaintenance = false;
   private _maintenanceWorkCycle = false;
   private _hasUnreadResult = false;
+  private _title = '';
   /** Last real entry into idle; passive redraws and maintenance do not renew it. */
   private _idleSince: number | null = null;
   private _acknowledgingDone = false;
@@ -305,6 +325,7 @@ export class Session extends EventEmitter {
       endTime: this._endTime,
       displayName: this.adapter.info.displayName,
       icon: this.adapter.info.icon,
+      title: this._title || undefined,
       cwd: this._cwd,
       workspaceCwd: this._workspaceCwd,
       hostname: this._hostname,
@@ -341,10 +362,26 @@ export class Session extends EventEmitter {
 
   write(data: string): void {
     if (stripPassiveTerminalInput(data)) {
+      this._lastUserInputAt = Date.now();
       this._maintenanceWorkCycle = false;
       this.markSeen();
     }
     this.adapter.write(data);
+  }
+
+  /** Whether a person may be in the middle of writing here. */
+  get msSinceUserInput(): number {
+    return Date.now() - this._lastUserInputAt;
+  }
+
+  /**
+   * Submit a message from another agent. A bracketed paste keeps its newlines
+   * from submitting early; Enter follows once the agent has taken the paste.
+   */
+  submitAgentMessage(text: string): void {
+    this._maintenanceWorkCycle = false;
+    this.adapter.write(`\x1b[200~${text}\x1b[201~`);
+    this.scheduleSubmitWrite('\r', 400, false);
   }
 
   /**
@@ -417,7 +454,10 @@ export class Session extends EventEmitter {
       if (this.autoApprove) {
         this.startAutoApproveTicker();
       } else {
-        this.stopAutoApproveTicker();
+        // With a stashed draft outstanding the ticker stays up to restore it,
+        // then stops itself.
+        if (this._draftStashPending) this.resetAutoApproveState();
+        else this.stopAutoApproveTicker();
         // If auto-approve is disabled during the quiet grace period, surface
         // the still-visible prompt immediately instead of leaving the public
         // status at the preceding running state.
@@ -708,6 +748,8 @@ export class Session extends EventEmitter {
       };
     }
 
+    if (event.type === 'raw:output' || event.type === 'tool:detect') this.syncTitle(event.timestamp);
+
     if (event.type === 'raw:output') {
       const tRing = PROF.profiling ? PROF.nowNs() : 0n;
       const rawData = event.data as RawOutputData;
@@ -820,6 +862,13 @@ export class Session extends EventEmitter {
     this.emit('event', event);
   }
 
+  private syncTitle(timestamp: number): void {
+    const title = this.adapter.taskTitle;
+    if (title === this._title) return;
+    this._title = title;
+    this.handleEvent({ type: 'title:change', sessionId: this.id, timestamp, data: { title } });
+  }
+
   private startAutoApproveTicker(): void {
     if (this._autoApproveTicker) return;
     this.resetAutoApproveState();
@@ -842,6 +891,7 @@ export class Session extends EventEmitter {
   private isVerifiedAutoApprovePrompt(): boolean {
     if (!this.autoApprove) return false;
     const screen = this.adapter.getScreenSnapshot();
+    if (this.canStashDraft(readClaudeComposer(screen.recent))) return true;
     const detection = screen.detection;
     return detection?.rawState === 'blocked'
       && detection.visibleBlocker
@@ -895,7 +945,10 @@ export class Session extends EventEmitter {
    * itself is enough to notify the user, but never enough to authorize input.
    */
   private tickAutoApprove(): void {
-    if (!this.autoApprove) return;
+    if (!this.autoApprove && !this._draftStashPending) {
+      this.stopAutoApproveTicker();
+      return;
+    }
 
     const now = Date.now();
     const status = this.adapter.status;
@@ -905,6 +958,9 @@ export class Session extends EventEmitter {
     }
 
     const screen = this.adapter.getScreenSnapshot();
+    this.tickDraft(readClaudeComposer(screen.recent), now);
+    if (!this.autoApprove) return;
+
     const promptVisible = status === 'waiting_input' || screen.promptVisible;
 
     if (!promptVisible) {
@@ -1000,6 +1056,48 @@ export class Session extends EventEmitter {
     });
     this._autoApproveLastPressAt = now;
     this._autoApprovePressCount++;
+  }
+
+  /** A draft hides an approval, and stashing it cannot overwrite another one. */
+  private canStashDraft(composer: ClaudeComposer | null): boolean {
+    return composer !== null && composer.blocksApproval
+      && !composer.stashed && !this._draftStashPending;
+  }
+
+  /**
+   * Move the user's draft out of the way of an approval card, and back again.
+   * This only shifts focus: the card is still answered by the verified-prompt
+   * path once it is on screen with "Yes" selected.
+   */
+  private tickDraft(composer: ClaudeComposer | null, now: number): void {
+    if (!composer) return;
+    if (composer.draft !== this._draftText) {
+      this._draftText = composer.draft;
+      this._draftChangedAt = now;
+    }
+    if (now - this._draftKeyAt < DRAFT_KEY_COOLDOWN_MS) return;
+
+    if (this._draftStashPending) {
+      if (!composer.stashed) {
+        // Restored, by us or by the user.
+        this._draftStashPending = false;
+      } else if (composer.draft === '') {
+        this._draftKeyAt = now;
+        this.adapter.forwardKeys(CLAUDE_STASH_KEY);
+        return;
+      } else {
+        // The user is writing something new; restore once that is sent.
+        return;
+      }
+    }
+
+    if (this.autoApprove && this.canStashDraft(composer)
+        && now - this._draftChangedAt >= DRAFT_SETTLE_MS
+        && now - this._lastUserInputAt >= DRAFT_SETTLE_MS) {
+      this._draftStashPending = true;
+      this._draftKeyAt = now;
+      this.adapter.forwardKeys(CLAUDE_STASH_KEY);
+    }
   }
 
   /** Diagnostic snapshot of the auto-approve ticker state. */

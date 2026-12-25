@@ -3,6 +3,7 @@ import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
 import type { AddressInfo } from 'node:net';
 import type { SessionManager } from '../session/manager.js';
+import { authorizeAgent, setupAgentRoutes } from './agent-api.js';
 import { setupRoutes } from './routes.js';
 import { setupWebSocket } from './websocket.js';
 import { setupStatic } from './static.js';
@@ -46,6 +47,7 @@ export async function createServer(
   // Auth: always enabled. CLI --password overrides; otherwise uses stored password or prompts setup.
   const auth = await setupAuth(app, options.password, {
     allowInsecureHttp: options.allowInsecureHttp ?? process.env.SWARMIE_ALLOW_INSECURE_HTTP === '1',
+    authorizeAgent: (request) => authorizeAgent(manager, request),
   });
 
   // WebSocket support. Enable per-message deflate: terminal output is highly
@@ -68,6 +70,7 @@ export async function createServer(
 
   // REST API routes
   setupRoutes(app, manager);
+  setupAgentRoutes(app, manager);
 
   // WebSocket handler
   const { broadcastShutdown, stop: stopWebSocket, setCliSize, dropCliSize } = setupWebSocket(app, manager, auth);

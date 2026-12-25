@@ -6,12 +6,14 @@ import type { FastifyInstance } from 'fastify';
 import type { SessionManager } from '../session/manager.js';
 import { loadRecording } from '../session/replayer.js';
 import { loadConfig } from '../cli/config.js';
-import { getDefaultShell, isPowerShell, shellBasename } from '../cli/shell.js';
-import { createAdapter, getAdapterNames } from '../adapters/registry.js';
+import { getDefaultShell } from '../cli/shell.js';
+import { getAdapterNames } from '../adapters/registry.js';
 import { nanoid } from 'nanoid';
 import { logObservabilityEvent, resolveRequestId } from './observability.js';
 import { stripAnsiToText } from '../adapters/ansi.js';
 import type { Session } from '../session/session.js';
+import { createManagedSession } from '../session/create.js';
+import { detectionRules } from '../detection/index.js';
 
 const WAITABLE_STATES = new Set([
   'starting',
@@ -393,41 +395,19 @@ export function setupRoutes(app: FastifyInstance, manager: SessionManager): void
     const sessionCwd = resolveSessionWorkingDirectory(cwd);
 
     const sessionId = nanoid(12);
-    const name = sessionName || `${isPowerShell(tool) ? shellBasename(tool) : tool}-${sessionId.slice(0, 6)}`;
 
     try {
-      const cwdStat = statSync(sessionCwd);
-      if (!cwdStat.isDirectory()) {
-        throw new Error(`Working directory is not a directory: ${sessionCwd}`);
-      }
-
-      const adapter = createAdapter(tool, {
-        sessionId,
-        toolArgs: args ?? [],
-        cols: cols ?? 120,
-        rows: rows ?? 30,
-        cwd: sessionCwd,
+      const session = createManagedSession(manager, {
+        id: sessionId, name: sessionName, tool, args, cwd: sessionCwd, cols, rows,
       });
-
-      const session = manager.addSession(sessionId, name, adapter, { cwd: sessionCwd });
-      session.isLocal = false;
-      session.start();
-
       logObservabilityEvent('session.create.success', {
         requestId,
         sessionId,
         errorCode: null,
         details: { tool },
       });
-
-      return { id: sessionId, name, tool, status: session.status };
+      return { id: sessionId, name: session.name, tool, status: session.status };
     } catch (err) {
-      // A spawn failure must not leave a phantom session in the dashboard.
-      const failedSession = manager.getSession(sessionId);
-      if (failedSession) {
-        try { failedSession.kill(); } catch { /* ignore */ }
-        manager.removeSession(sessionId);
-      }
       const message = err instanceof Error ? err.message : String(err);
       logObservabilityEvent('session.create.failed', {
         level: 'error',
@@ -449,6 +429,9 @@ export function setupRoutes(app: FastifyInstance, manager: SessionManager): void
       });
     }
   });
+
+  // Which local detection rule files are active, and why any was ignored.
+  app.get('/api/detection/rules', async () => detectionRules.status);
 
   // List available tools
   app.get('/api/tools', async () => {

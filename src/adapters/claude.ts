@@ -58,7 +58,7 @@ export class ClaudeAdapter extends BaseAdapter {
       cwd: this.cwd,
       // Strip COLUMNS/LINES so the child queries the PTY's actual size;
       // strip CLAUDECODE to avoid the nested-detection guard.
-      env: buildSpawnEnv(['CLAUDECODE']),
+      env: buildSpawnEnv(this.sessionId, ['CLAUDECODE']),
     });
     this.startCwdTracking(this.ptyProcess.pid);
 

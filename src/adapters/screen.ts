@@ -46,6 +46,21 @@ interface HeadlessBuffer {
   getLine(y: number): { translateToString(trimRight?: boolean): string; isWrapped?: boolean } | undefined;
 }
 
+/** Agents draw placeholders and suggestions dimmed; drop them to leave typed text. */
+interface DimLine {
+  length: number;
+  getCell(x: number): { getChars(): string; getWidth(): number; isDim(): number } | undefined;
+}
+
+function undimmedText(line: DimLine): string {
+  let text = '';
+  for (let x = 0; x < line.length; x++) {
+    const cell = line.getCell(x);
+    if (cell && cell.getWidth() > 0) text += cell.isDim() ? ' ' : cell.getChars() || ' ';
+  }
+  return text.trimEnd();
+}
+
 /**
  * Server-side headless terminal that mirrors what the user sees on screen.
  * The detection layer reads from the rendered screen instead of trying to
@@ -166,7 +181,7 @@ export class HeadlessScreen {
    * a prompt has scrolled slightly out of view but is still relevant. Capped
    * to whatever the scrollback buffer retains.
    */
-  getRecentText(extraScrollback = 20): string {
+  getRecentText(extraScrollback = 20, skipDim = false): string {
     try {
       const buf = this.term.buffer.active;
       const top = Math.max(0, buf.viewportY - extraScrollback);
@@ -174,7 +189,7 @@ export class HeadlessScreen {
       const out: string[] = [];
       for (let i = top; i < bottom; i++) {
         const line = buf.getLine(i);
-        const text = line ? line.translateToString(true) : '';
+        const text = !line ? '' : skipDim ? undimmedText(line as unknown as DimLine) : line.translateToString(true);
         // A row the terminal wrapped is a continuation of the row above, not a
         // new line. Detection regexes use '.', which never matches '\n', so a
         // status line like "Working… (23s · esc to interrupt)" would stop

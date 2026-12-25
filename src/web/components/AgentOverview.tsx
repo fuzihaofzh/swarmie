@@ -56,6 +56,7 @@ function matchesQuery(session: SessionSummary, query: string, allSessions: reado
   if (!q) return true;
   return [
     session.name,
+    session.title,
     session.tool,
     session.displayName,
     session.status,
@@ -351,6 +352,7 @@ export function AgentOverview() {
                     <span>{sessionDisplayLabel(session, sessions)}</span>
                     <span className={`agent-status-chip status-${session.status}`}>{statusLabel(session.status)}</span>
                   </div>
+                  {session.title && <div className="agent-row-task" title={session.title}>{session.title}</div>}
                   <div className="agent-row-meta">
                     <span>{hostLabel(session, sessions)}</span>
                     <span>{shortPath(sessionWorkspacePath(session, sessions))}</span>

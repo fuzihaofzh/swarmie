@@ -142,8 +142,39 @@ swarmie [command] [options] [-- tool-args...]
 | `--port <n>` | `3200` | Dashboard port |
 | `--host <addr>` | `127.0.0.1` | Listen address (`0.0.0.0` for network access) |
 | `--password <pw>` | — | Require password for dashboard access |
+| `--no-restore` | — | Start without the sessions of the previous server |
 | `--record` | — | Record session to JSONL |
 | `--no-web` | — | Disable the web dashboard |
+
+## Restart Recovery
+
+Sessions the dashboard started come back when the server restarts on the same port, with their
+name, tags, settings and directory. Processes themselves do not survive, so swarmie starts them again:
+
+- Claude Code, Codex and OMP reopen the same conversation when it can be identified.
+- Plain `ssh host` and `tmux attach` reconnect.
+- Any other command is typed at the prompt but **not** run; press Enter if you want it.
+
+The state is in `~/.swarmie/sessions-<port>.json` (readable only by you). A server older than this
+feature does not write it. Run `swarmie ctl snapshot --port 3200` right before stopping such a server.
+
+## Agents Working Together
+
+Inside a swarmie session, an agent (or you) can work with the others:
+
+```bash
+swarmie ctl list
+swarmie ctl start claude --cwd ../api --name reviewer --prompt "Review the last commit" --wait
+swarmie ctl prompt reviewer "Now check the tests" --wait
+swarmie ctl read reviewer --lines 200
+swarmie ctl stop reviewer
+```
+
+To teach Claude Code about it: `mkdir -p ~/.claude/skills/swarmie && swarmie ctl skill > ~/.claude/skills/swarmie/SKILL.md`.
+
+Messages say which session sent them. A session cannot answer another agent's permission dialog,
+type into a shell, write over your draft, or stop a session it did not start. It can read every
+session's screen, so set `SWARMIE_AGENT_API=0` when starting swarmie if you do not want this.
 
 ## Architecture
 

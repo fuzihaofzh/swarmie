@@ -70,6 +70,17 @@ function promptBoxBody(text: string): string {
   return lines.slice(start, end).join('\n');
 }
 
+/** The last non-empty line above the composer, where agents put their activity summary. */
+function abovePromptBox(text: string): string {
+  const lines = withoutTrailingBlankLines(text);
+  for (let i = lines.length - 1; i > 0; i--) {
+    if (!PROMPT_LINE_RE.test(lines[i]) || !HORIZONTAL_RULE_RE.test(lines[i - 1])) continue;
+    for (let j = i - 2; j >= 0; j--) if (lines[j].trim()) return lines[j];
+    return '';
+  }
+  return '';
+}
+
 /**
  * The currently selected numbered prompt card, from a little context above the
  * selection through the bottom controls.
@@ -122,6 +133,7 @@ export function selectDetectionRegion(input: DetectionInput, region: DetectionRe
     case 'after_last_horizontal_rule': return afterLastHorizontalRule(input.recent);
     case 'after_last_prompt_marker': return afterLastPromptMarker(input.recent);
     case 'prompt_box_body': return promptBoxBody(input.recent);
+    case 'above_prompt_box': return abovePromptBox(input.recent);
     case 'numbered_prompt_card': return selectNumberedPromptCard(input.recent);
     case 'osc_title': return input.oscTitle ?? '';
     case 'osc_progress': return input.oscProgress ?? '';

@@ -1,3 +1,5 @@
+import { applyAgentEnv } from '../session/agent-identity.js';
+import { agentTaskTitle } from './agent-title.js';
 import { EventEmitter } from 'node:events';
 import { readlink } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
@@ -29,6 +31,9 @@ import type {
 const execFileAsync = promisify(execFile);
 
 const COMMAND_IDLE_TIMEOUT_MS = 30_000;
+/** Claude can look ready for a moment between two steps of one turn. */
+const CLAUDE_READY_MS = 2_000;
+const CLAUDE_REDRAW_MS = 10_000;
 // Settle time before re-reading a PTY owner's cwd after a command boundary.
 const CWD_REFRESH_DELAY_MS = 300;
 const ACTIVITY_CHECK_INTERVAL_MS = 2_000;
@@ -238,7 +243,7 @@ const TERMINAL_IDENTITY_ENV = [
 const SWARMIE_TERM_PROGRAM = 'iTerm.app';
 const SWARMIE_TERM_PROGRAM_VERSION = '3.5.6';
 
-export function buildSpawnEnv(extraExclude: string[] = []): Record<string, string> {
+export function buildSpawnEnv(sessionId: string, extraExclude: string[] = []): Record<string, string> {
   const exclude = new Set([
     'COLUMNS',
     'LINES',
@@ -264,6 +269,7 @@ export function buildSpawnEnv(extraExclude: string[] = []): Record<string, strin
   // agents probe — and it is the only standardized signal they look at.
   env.TERM_PROGRAM = SWARMIE_TERM_PROGRAM;
   env.TERM_PROGRAM_VERSION = SWARMIE_TERM_PROGRAM_VERSION;
+  applyAgentEnv(env, sessionId);
   return env;
 }
 
@@ -294,6 +300,9 @@ export abstract class BaseAdapter extends EventEmitter {
   private _screenMovementTimer: ReturnType<typeof setTimeout> | null = null;
   private _userInputActive = false;
   private _commandExecuting = false;
+  /** Since when Claude has shown a ready composer after working on this command. */
+  private _claudeReadySince: number | null = null;
+  private _claudeFinishedAt = 0;
   private _commandSawVisibleWork = false;
   private _lastActivity = Date.now();
   private _lastScreenFrame = '';
@@ -361,6 +370,21 @@ export abstract class BaseAdapter extends EventEmitter {
     const promptVisible = legacyPromptVisible
       || (this._detectionMode === 'active' && this._latestDetection?.visibleBlocker === true);
     return { viewport, recent, promptVisible, detection: this._latestDetection };
+  }
+
+  /** The task an agent put in its terminal title, or ''. */
+  get taskTitle(): string {
+    return agentTaskTitle(this.info.name, this._oscTitle, this.cwd);
+  }
+
+  /** Screen plus `lines` rows of scrollback; `skipDim` leaves out placeholder text. */
+  getRecentText(lines: number, skipDim = false): string {
+    return this._screen.getRecentText(lines, skipDim);
+  }
+
+  /** Pid of the process swarmie spawned, or null for sessions owned elsewhere. */
+  get rootPid(): number | null {
+    return this._cwdPid;
   }
 
   /** Explain the latest state decision without exposing terminal text by default. */
@@ -644,9 +668,19 @@ export abstract class BaseAdapter extends EventEmitter {
     const codexIdlePrompt = this.info.name === 'codex' && idleVisible && !busyVisible;
     const ompIdleTitle = this.info.name === 'omp' && this._detectionMode === 'active'
       && detection.matchedRuleId === 'title-ready' && detection.visibleIdle;
-    const movementBusy = screenMoved && !codexIdlePrompt && !ompIdleTitle && this.shouldTreatScreenMovementAsBusy(screen);
+    // Right after a turn Claude still redraws its footer and suggestions.
+    const claudeResting = this.info.name === 'claude' && this._detectionMode === 'active'
+      && !this._commandExecuting && !busyVisible && Date.now() - this._claudeFinishedAt < CLAUDE_REDRAW_MS
+      && detection.matchedRuleId === 'ready-prompt-box' && detection.visibleIdle;
+    const movementBusy = screenMoved && !codexIdlePrompt && !ompIdleTitle && !claudeResting && this.shouldTreatScreenMovementAsBusy(screen);
     const explicitWork = busyVisible || (this._detectionMode === 'active' && detection.visibleWorking);
     if (this._commandExecuting && explicitWork) this._commandSawVisibleWork = true;
+    // Claude's composer is visible all along, but its ready rule loses to any
+    // sign of work. See startCommandTimeout for how long it has to hold.
+    const claudeReady = this.info.name === 'claude' && this._detectionMode === 'active'
+      && this._commandSawVisibleWork && !explicitWork && !promptVisible
+      && detection.matchedRuleId === 'ready-prompt-box' && detection.visibleIdle;
+    this._claudeReadySince = claudeReady ? this._claudeReadySince ?? Date.now() : null;
     // OMP keeps repainting footer telemetry after a turn. Its explicit title
     // transition ends the submitted command without waiting for output silence.
     if (ompIdleTitle && this._commandSawVisibleWork) {
@@ -1020,6 +1054,7 @@ export abstract class BaseAdapter extends EventEmitter {
     this.scheduleCwdRefresh();
     this._commandExecuting = true;
     this._commandSawVisibleWork = false;
+    this._claudeReadySince = null;
     this._lastActivity = Date.now();
     // Deliberately omit submitted text: lifecycle consumers only need the
     // task boundary, and commands/prompts may contain secrets.
@@ -1075,6 +1110,13 @@ export abstract class BaseAdapter extends EventEmitter {
       }
 
       const now = Date.now();
+      if (this._commandExecuting && this._claudeReadySince !== null
+          && now - this._claudeReadySince >= CLAUDE_READY_MS) {
+        this._claudeFinishedAt = now;
+        this.stopCommandTracking();
+        this.setStatus('idle');
+        return;
+      }
       if (now - this._lastActivity <= COMMAND_IDLE_TIMEOUT_MS) return;
 
       // A working agent repaints — its elapsed-time counter ticks every
@@ -1099,6 +1141,7 @@ export abstract class BaseAdapter extends EventEmitter {
   private stopCommandTracking(): void {
     this._commandExecuting = false;
     this._commandSawVisibleWork = false;
+    this._claudeReadySince = null;
     this.stopCommandActivityInterval();
   }
 

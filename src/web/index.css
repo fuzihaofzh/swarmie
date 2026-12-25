@@ -442,6 +442,19 @@ body,
   font-size: 10px;
 }
 
+.workspace-agent-task,
+.agent-row-task {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+
+.tab-switcher-task {
+  color: var(--text-secondary, #8b949e);
+  font-weight: 400;
+}
+
 .workspace-agent-explanation {
   display: block;
   overflow: hidden;

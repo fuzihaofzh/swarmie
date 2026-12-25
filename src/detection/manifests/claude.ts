@@ -2,7 +2,7 @@ import type { AgentStateManifest } from '../types.js';
 
 export const claudeManifest: AgentStateManifest = {
   id: 'claude',
-  version: 5,
+  version: 6,
   aliases: ['claude-code'],
   rules: [
     {
@@ -18,6 +18,16 @@ export const claudeManifest: AgentStateManifest = {
       ] }],
       visibleBlocker: true,
       automationSafe: true,
+    },
+    {
+      // An unsent draft holds the keyboard, so no option is selected and the
+      // composer below would otherwise read as ready (see claude-draft.ts).
+      id: 'draft-held-approval',
+      state: 'blocked',
+      priority: 1150,
+      region: { kind: 'bottom_non_empty_lines', count: 24 },
+      regex: ['^\\s*send\\s+or\\s+clear\\s+your\\s+message\\s+to\\s+answer\\b[^─]{0,80}\\n\\s*─{4,}[^\\n]*\\n\\s*❯'],
+      visibleBlocker: true,
     },
     {
       id: 'title-busy-spinner',
@@ -70,6 +80,20 @@ export const claudeManifest: AgentStateManifest = {
           ] }],
         },
       ] }],
+      visibleBlocker: true,
+    },
+    {
+      // Adapted from herdr (Apache-2.0): mcp_elicitation_prompt.
+      id: 'mcp-elicitation',
+      state: 'blocked',
+      priority: 980,
+      region: { kind: 'whole_recent' },
+      contains: ['esc to cancel'],
+      lineRegex: ['^\\s*MCP server ["“].+["”] requests your input\\s*$'],
+      any: [
+        { lineRegex: ['^\\s*❯?\\s*Accept\\b'] },
+        { lineRegex: ['^\\s*❯?\\s*Decline\\b'] },
+      ],
       visibleBlocker: true,
     },
     {
@@ -133,6 +157,36 @@ export const claudeManifest: AgentStateManifest = {
       region: { kind: 'bottom_lines', count: 8 },
       lineRegex: ['\\((?:y/n|yes/no)\\)\\s*$'],
       visibleBlocker: true,
+    },
+    {
+      // The next three are adapted from herdr (Apache-2.0): live_turn_working,
+      // background_agents_working and background_mcp_task_working.
+      id: 'live-turn',
+      state: 'working',
+      priority: 730,
+      region: { kind: 'bottom_non_empty_lines', count: 12 },
+      any: [
+        { lineRegex: ['^\\s*[⏸⏵].*esc to interrupt(?:\\s|·|$)'] },
+        { lineRegex: ['^[*·✢✳✶✻✽]\\s+\\S.*…\\s+\\(\\d+[smh](?:\\s|·)'] },
+        { lineRegex: ['^[✢✳✶✻✽]\\s+\\S+…\\s*$'] },
+      ],
+      visibleWorking: true,
+    },
+    {
+      id: 'background-agents',
+      state: 'working',
+      priority: 725,
+      region: { kind: 'above_prompt_box' },
+      regex: ['^\\s*[*·✢✳✶✻✽]\\s+Waiting for [1-9]\\d* background agents? to finish\\s*$'],
+      visibleWorking: true,
+    },
+    {
+      id: 'background-mcp-task',
+      state: 'working',
+      priority: 725,
+      region: { kind: 'bottom_non_empty_lines', count: 12 },
+      regex: ['^[*·✢✳✶✻✽][ \\t]+\\S[^\\n]*(?:\\n[ \\t]+[^\\n]*){0,3}·\\s+[1-9]\\d*\\s+MCP\\s+tasks?\\s+still\\s+running[ \\t]*$'],
+      visibleWorking: true,
     },
     {
       id: 'visible-work-status',

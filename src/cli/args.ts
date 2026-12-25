@@ -31,6 +31,8 @@ export interface SwarmieOptions {
   record: boolean;
   server?: string;
   password?: string;
+  /** Bring back the sessions of the previous server on this port. */
+  restore?: boolean;
 }
 
 export interface ParsedArgs {
@@ -55,7 +57,9 @@ export function createProgram(): Command {
     .option('--session-name <name>', 'Custom session name')
     .option('--record', 'Record session to JSONL', false)
     .option('--server <host:port>', 'Connect to a remote coordinator')
-    .option('--password <string>', 'Password for web dashboard');
+    .option('--password <string>', 'Password for web dashboard')
+    .option('--no-restore', 'Start without the sessions of the previous server')
+    .addHelpText('after', '\nInside a session: swarmie ctl help');
 
   return program;
 }
@@ -95,6 +99,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
       record: opts.record,
       server: opts.server,
       password: opts.password,
+      restore: opts.restore !== false,
     },
     toolArgs,
   };

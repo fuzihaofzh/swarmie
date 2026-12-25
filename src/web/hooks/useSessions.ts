@@ -18,6 +18,8 @@ export interface SessionSummary {
   endTime?: number;
   displayName: string;
   icon: string;
+  /** What the agent says it is working on. */
+  title?: string;
   cwd: string;
   workspaceCwd?: string;
   hostname: string;
@@ -381,6 +383,10 @@ export const useSessionStore = create<SessionState>((set) => ({
           s.id === event.sessionId ? { ...s, tool: detectedTool, displayName } : s,
         );
       }
+      if (event.type === 'title:change') {
+        const { title } = event.data as { title: string };
+        sessions = sessions.map((s) => (s.id === event.sessionId ? { ...s, title } : s));
+      }
       if (event.type === 'cwd:change') {
         const { cwd, hostname } = event.data as { cwd: string; hostname?: string };
         if (cwd && cwd !== '~') {
@@ -434,6 +440,11 @@ export const useSessionStore = create<SessionState>((set) => ({
         sessions = sessions.map((s) =>
           s.id === sessionId ? { ...s, tool: detectedTool, displayName } : s,
         );
+      }
+      const titleEvt = newEvents.findLast((e) => e.type === 'title:change');
+      if (titleEvt) {
+        const { title } = titleEvt.data as { title: string };
+        sessions = sessions.map((s) => (s.id === sessionId ? { ...s, title } : s));
       }
       const cwdEvt = newEvents.findLast((e) => e.type === 'cwd:change');
       if (cwdEvt) {

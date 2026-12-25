@@ -1,3 +1,6 @@
+import { detectionRules } from './detection/index.js';
+import { setAgentEndpoint } from './session/agent-identity.js';
+import { SessionStore } from './session/store.js';
 import { existsSync, writeFileSync, unlinkSync, readFileSync } from 'node:fs';
 import type { SwarmieOptions } from './cli/index.js';
 import { ensureConfigDir, getSocketPath, getLockPath } from './cli/config.js';
@@ -52,6 +55,8 @@ export async function startCoordinator(
   }
 
   ensureConfigDir();
+  detectionRules.start();
+  setAgentEndpoint(options.host, options.port);
   const socketPath = getSocketPath(options.port);
   const lockPath = getLockPath(options.port);
 
@@ -189,12 +194,21 @@ async function startAsCoordinator(
     }
   }
 
+  // Saves the sessions this server owns, and brings back those of the last one.
+  const store = new SessionStore(manager, options.port);
+  if (options.restore !== false) {
+    const restored = await store.restore();
+    if (restored > 0) console.error(`[swarmie] Restored ${restored} session(s) from the last run`);
+  }
+  store.start();
+
   // Start web server
   let server: Awaited<ReturnType<typeof createServer>>;
   try {
     server = await createServer(manager, { port: options.port, host: options.host, password: options.password });
   } catch (error) {
     recorder?.close();
+    await store.close();
     await abortStartup();
     throw error;
   }
@@ -207,6 +221,7 @@ async function startAsCoordinator(
     setCliSize: server.setCliSize,
     cleanup: async () => {
       recorder?.close();
+      await store.close();
       // Kill all still-running sessions
       for (const s of manager.getAllSessions()) {
         if (!['completed', 'error'].includes(s.status)) {

@@ -253,6 +253,8 @@ function sendHtmlRedirect(reply: FastifyReply, location: '/login' | '/setup'): v
 export interface AuthOptions {
   /** Explicit opt-in for an encrypted VPN or other externally protected HTTP link. */
   allowInsecureHttp?: boolean;
+  /** Accepts a session's own token, for /api/agent/ only. */
+  authorizeAgent?: (request: FastifyRequest) => boolean;
 }
 
 export interface AuthHandle {
@@ -411,6 +413,8 @@ export async function setupAuth(app: FastifyInstance, cliPassword?: string, opti
     const cookie = sameOrigin(request) ? parseCookies(request.headers.cookie)[COOKIE_NAME] : undefined;
     const token = [bearer, protocol, cookie].find(validToken);
     if (token) { requestTokens.set(request, token); return; }
+
+    if (path.startsWith('/api/agent/') && options.authorizeAgent?.(request)) return;
 
     if (path.startsWith('/api/') || path === '/ws') {
       const requestId = resolveRequestId(request);

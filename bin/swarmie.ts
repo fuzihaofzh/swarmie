@@ -1,11 +1,16 @@
 #!/usr/bin/env node
 
 import { parseArgs } from '../src/cli/index.js';
-import { createAdapter } from '../src/adapters/index.js';
 import { nanoid } from 'nanoid';
 import { getDefaultShell } from '../src/cli/shell.js';
 
 async function main(): Promise<void> {
+  if (process.argv[2] === 'ctl') {
+    const { runCtl } = await import('../src/cli/ctl.js');
+    process.exitCode = await runCtl(process.argv.slice(3));
+    return;
+  }
+
   const parsed = parseArgs(process.argv);
   const { swarmieOptions, toolArgs } = parsed;
   const tool = parsed.tool === 'shell' ? getDefaultShell() : parsed.tool;
@@ -47,7 +52,14 @@ async function main(): Promise<void> {
     console.error(`[swarmie] Dashboard: http://${dashHost}:${swarmieOptions.port}`);
   }
 
+  // Sessions learn their server's address from their environment.
+  if (swarmieOptions.web && !swarmieOptions.server) {
+    const { setAgentEndpoint } = await import('../src/session/agent-identity.js');
+    setAgentEndpoint(swarmieOptions.host, swarmieOptions.port);
+  }
+
   // Create the adapter
+  const { createAdapter } = await import('../src/adapters/index.js');
   const adapter = createAdapter(tool, {
     sessionId,
     toolArgs,

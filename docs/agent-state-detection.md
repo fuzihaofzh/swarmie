@@ -89,6 +89,29 @@ or an arbitrary numbered menu can still produce `blocked`, but cannot send a
 key. Each automatic Enter is recorded as an `automation:action` event with the
 rule ID, CR/LF encoding, and attempt number; prompt text is not recorded.
 
+## Local rules
+
+When an agent changes its wording, put a JSON file in `~/.swarmie/detection/`. It takes effect
+within two seconds, without a restart, and removing it restores the built-in rules:
+
+```json
+{
+  "agent": "claude",
+  "disable": ["ready-prompt-box"],
+  "rules": [{
+    "id": "new-dialog",
+    "state": "blocked",
+    "priority": 1000,
+    "region": { "kind": "viewport" },
+    "contains": ["shall we continue"],
+    "visibleBlocker": true
+  }]
+}
+```
+
+`GET /api/detection/rules` lists the files and why any was rejected. Local rules only affect the
+displayed state: `automationSafe` is refused, so they can never cause an automatic approval.
+
 ## Rule safety
 
 A visible blocker is stronger than a question or an isolated keyword. Rules

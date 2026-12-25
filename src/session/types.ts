@@ -42,6 +42,8 @@ export interface SessionSummary {
   endTime?: number;
   displayName: string;
   icon: string;
+  /** What the agent says it is working on. */
+  title?: string;
   cwd: string;
   workspaceCwd?: string;
   hostname: string;

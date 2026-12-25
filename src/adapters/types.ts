@@ -8,6 +8,7 @@ export type NormalizedEventType =
   | 'tool:detect'
   | 'agent:state'
   | 'automation:action'
+  | 'title:change'
   | 'cwd:change'
   | 'user:input'
   | 'error'
